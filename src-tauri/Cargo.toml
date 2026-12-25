@@ -1,0 +1,33 @@
+[package]
+name = "tonic"
+version = "0.1.0"
+description = "Tonic — Local AI model and inference server manager powered by llama-swap"
+authors = ["Tonic"]
+edition = "2021"
+
+[lib]
+name = "tonic_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+futures-util = "0.3"
+zip = "2"
+sysinfo = "0.33"
+dirs = "6"
+walkdir = "2"
+regex = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+which = "7"
+anyhow = "1"

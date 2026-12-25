@@ -228,7 +228,54 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
                         has_installed_backend,
                     });
                 }
-                // 3. ONNX GenAI model folder (detected via genai_config.json or .onnx)
+                // 3. Piper ONNX voice files (paired .onnx + .onnx.json)
+                else if lower.ends_with(".onnx")
+                    && PathBuf::from(format!("{}.json", path.to_string_lossy())).exists()
+                {
+                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    let stem = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| fname.clone());
+                    let id = sanitize_model_id(&stem);
+                    if !seen_ids.insert(id.clone()) {
+                        continue;
+                    }
+                    let ov = overrides.get(&id);
+                    let backend_id = ov
+                        .and_then(|o| o.backend_id.clone())
+                        .unwrap_or_else(|| "piper".to_string());
+                    let variant_id = ov.and_then(|o| o.variant_id.clone());
+                    let has_installed_backend = find_installed_binary_for_backend(
+                        state,
+                        &backend_id,
+                        variant_id.as_deref(),
+                    )
+                    .is_some();
+
+                    results.push(LocalModel {
+                        id,
+                        name: stem,
+                        file_path: path.to_string_lossy().to_string(),
+                        size_bytes,
+                        backend_id,
+                        task: ov
+                            .and_then(|o| o.task.clone())
+                            .unwrap_or_else(|| "audio".to_string()),
+                        quantization: None,
+                        format: "ONNX (Piper)".to_string(),
+                        source_dir: root_str.clone(),
+                        favorite: ov.map(|o| o.favorite).unwrap_or(false),
+                        variant_id,
+                        ctx_size: ov.and_then(|o| o.ctx_size),
+                        gpu_layers: ov.and_then(|o| o.gpu_layers),
+                        extra_args: ov.map(|o| o.extra_args.clone()).unwrap_or_default(),
+                        ttl_secs: ov.and_then(|o| o.ttl_secs),
+                        custom_cmd: ov.and_then(|o| o.custom_cmd.clone()),
+                        has_installed_backend,
+                    });
+                }
+                // 4. ONNX model folder (Sherpa-ONNX via tokens.txt, or ONNX Runtime GenAI)
                 else if lower == "genai_config.json" || lower.ends_with(".onnx") {
                     let Some(parent) = path.parent() else {
                         continue;
@@ -246,10 +293,16 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
                         continue;
                     }
                     let size_bytes = dir_size(parent);
+                    let is_sherpa = parent.join("tokens.txt").exists();
+                    let default_backend = if is_sherpa {
+                        "sherpa-onnx"
+                    } else {
+                        "onnxruntime-genai"
+                    };
                     let ov = overrides.get(&id);
                     let backend_id = ov
                         .and_then(|o| o.backend_id.clone())
-                        .unwrap_or_else(|| "onnxruntime-genai".to_string());
+                        .unwrap_or_else(|| default_backend.to_string());
                     let variant_id = ov.and_then(|o| o.variant_id.clone());
                     let has_installed_backend = find_installed_binary_for_backend(
                         state,
@@ -259,8 +312,10 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
                     .is_some();
 
                     let dir_lower = dir_name.to_ascii_lowercase();
-                    let default_task = if dir_lower.contains("whisper")
+                    let default_task = if is_sherpa
+                        || dir_lower.contains("whisper")
                         || dir_lower.contains("moonshine")
+                        || dir_lower.contains("parakeet")
                         || dir_lower.contains("kokoro")
                     {
                         "audio"
@@ -278,7 +333,11 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
                             .and_then(|o| o.task.clone())
                             .unwrap_or_else(|| default_task.to_string()),
                         quantization: None,
-                        format: "ONNX".to_string(),
+                        format: if is_sherpa {
+                            "ONNX (Sherpa)".to_string()
+                        } else {
+                            "ONNX".to_string()
+                        },
                         source_dir: root_str.clone(),
                         favorite: ov.map(|o| o.favorite).unwrap_or(false),
                         variant_id,

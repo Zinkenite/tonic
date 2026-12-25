@@ -23,6 +23,9 @@ tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 futures-util = "0.3"
 zip = "2"
+tar = "0.4"
+bzip2 = "0.5"
+flate2 = "1"
 sysinfo = "0.33"
 dirs = "6"
 walkdir = "2"

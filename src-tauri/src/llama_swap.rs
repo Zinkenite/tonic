@@ -171,7 +171,7 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
         };
 
         let (cmd, check_endpoint) = match m.backend_id.as_str() {
-            "llama.cpp" => {
+            "llama.cpp" | "ik_llama.cpp" => {
                 let mut parts = vec![
                     format!("\"{}\"", bin_path),
                     "--port ${PORT}".to_string(),
@@ -201,6 +201,16 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
                     parts.push(m.extra_args.trim().to_string());
                 }
                 (parts.join(" "), Some("/".to_string()))
+            }
+            "sherpa-onnx" => {
+                let mut parts = vec![
+                    format!("\"{}\"", bin_path),
+                    "--port=${PORT}".to_string(),
+                ];
+                if !m.extra_args.trim().is_empty() {
+                    parts.push(m.extra_args.trim().to_string());
+                }
+                (parts.join(" "), None)
             }
             "stable-diffusion.cpp" => {
                 let mut parts = vec![

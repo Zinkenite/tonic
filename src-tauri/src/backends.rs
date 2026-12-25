@@ -113,6 +113,44 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         ],
     },
     BackendSpec {
+        id: "ik_llama.cpp",
+        name: "ik_llama.cpp",
+        category: "llm",
+        subtitle: "Performance-focused llama.cpp fork for IQ quants and fast CPU+GPU MoE offloading",
+        repo: "Thireus/ik_llama.cpp",
+        license: "MIT",
+        primary_binary: "llama-server.exe",
+        variants: &[
+            VariantSpec {
+                id: "cuda-12",
+                label: "CUDA 12 (AVX2)",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 12 build of ik_llama.cpp with cudart runtime DLLs bundled.",
+                asset_pattern: r"^ik_llama-main-.*-bin-win-cuda-12\.\d+-x64-avx2\.zip$",
+                companion_asset_pattern: Some(r"^ik_llama-cudart-main-.*-bin-win-cuda-12\.\d+-x64-avx2\.zip$"),
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "cuda-13",
+                label: "CUDA 13 (AVX2)",
+                runtime_kind: "Native",
+                description: "Latest CUDA 13 build of ik_llama.cpp for newer NVIDIA drivers, with cudart bundled.",
+                asset_pattern: r"^ik_llama-main-.*-bin-win-cuda-13\.\d+-x64-avx2\.zip$",
+                companion_asset_pattern: Some(r"^ik_llama-cudart-main-.*-bin-win-cuda-13\.\d+-x64-avx2\.zip$"),
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "cpu",
+                label: "CPU (AVX2)",
+                runtime_kind: "Native",
+                description: "CPU-only ik_llama.cpp AVX2 build for fast quantized inference without a GPU.",
+                asset_pattern: r"^ik_llama-main-.*-bin-win-cpu-x64-avx2\.zip$",
+                companion_asset_pattern: None,
+                recommended_vendor: None,
+            },
+        ],
+    },
+    BackendSpec {
         id: "onnxruntime-genai",
         name: "ONNX Runtime GenAI",
         category: "llm",
@@ -187,6 +225,62 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
                 recommended_vendor: None,
             },
         ],
+    },
+    BackendSpec {
+        id: "sherpa-onnx",
+        name: "Sherpa-ONNX",
+        category: "audio",
+        subtitle: "Native C++/ONNX speech runtime for Parakeet, Moonshine, SenseVoice STT & Kokoro/VITS TTS",
+        repo: "k2-fsa/sherpa-onnx",
+        license: "Apache-2.0",
+        primary_binary: "sherpa-onnx-offline-websocket-server.exe",
+        variants: &[
+            VariantSpec {
+                id: "cuda-12",
+                label: "CUDA 12",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 12 + cuDNN 9 Sherpa-ONNX runtime for accelerated STT and TTS.",
+                asset_pattern: r"^sherpa-onnx-v.*-cuda-12\.x-.*-win-x64-cuda\.tar\.bz2$",
+                companion_asset_pattern: None,
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "cuda-13",
+                label: "CUDA 13",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 13 + cuDNN 9 Sherpa-ONNX runtime for modern NVIDIA drivers.",
+                asset_pattern: r"^sherpa-onnx-v.*-cuda-13\.x-.*-win-x64-cuda\.tar\.bz2$",
+                companion_asset_pattern: None,
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "cpu",
+                label: "CPU (STT + TTS)",
+                runtime_kind: "Native",
+                description: "Full Windows x64 shared Release build with both speech recognition and TTS support.",
+                asset_pattern: r"^sherpa-onnx-v.*-win-x64-shared-MD-Release\.tar\.bz2$",
+                companion_asset_pattern: None,
+                recommended_vendor: None,
+            },
+        ],
+    },
+    BackendSpec {
+        id: "piper",
+        name: "Piper TTS",
+        category: "audio",
+        subtitle: "Ultra-fast local neural text-to-speech engine powered by ONNX",
+        repo: "rhasspy/piper",
+        license: "MIT",
+        primary_binary: "piper.exe",
+        variants: &[VariantSpec {
+            id: "cpu",
+            label: "CPU (Windows x64)",
+            runtime_kind: "Native",
+            description: "Portable native piper.exe with bundled ONNX Runtime and espeak-ng data for instant CPU TTS.",
+            asset_pattern: r"^piper_windows_amd64\.zip$",
+            companion_asset_pattern: None,
+            recommended_vendor: None,
+        }],
     },
     BackendSpec {
         id: "stable-diffusion.cpp",
@@ -290,9 +384,10 @@ pub fn variant_key(backend_id: &str, variant_id: &str) -> String {
 
 pub async fn fetch_repo_release(
     state: &AppState,
-    repo: &str,
+    spec: &BackendSpec,
     force_refresh: bool,
 ) -> Option<CachedReleaseInfo> {
+    let repo = spec.repo;
     let now = Utc::now().timestamp();
     if !force_refresh {
         if let Ok(cache) = state.release_cache.lock() {
@@ -304,18 +399,35 @@ pub async fn fetch_repo_release(
         }
     }
 
-    let url = format!("https://api.github.com/repos/{}/releases?per_page=8", repo);
+    let url = format!("https://api.github.com/repos/{}/releases?per_page=10", repo);
     let resp = state.http_client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let releases: Vec<GhRelease> = resp.json().await.ok()?;
 
-    // Pick the newest release that actually has downloadable Windows/binary assets
+    let variant_regexes: Vec<Regex> = spec
+        .variants
+        .iter()
+        .filter_map(|v| Regex::new(v.asset_pattern).ok())
+        .collect();
+
+    // Prefer the newest release that matches at least one configured variant asset pattern
     let chosen = releases
-        .into_iter()
-        .find(|r| r.assets.iter().any(|a| a.name.to_ascii_lowercase().contains("win")))
-        .or_else(|| None)?;
+        .iter()
+        .position(|r| {
+            r.assets
+                .iter()
+                .any(|a| variant_regexes.iter().any(|re| re.is_match(&a.name)))
+        })
+        .or_else(|| {
+            releases.iter().position(|r| {
+                r.assets
+                    .iter()
+                    .any(|a| a.name.to_ascii_lowercase().contains("win"))
+            })
+        })
+        .map(|idx| releases.into_iter().nth(idx).unwrap())?;
 
     let info = CachedReleaseInfo {
         tag_name: chosen.tag_name,
@@ -343,7 +455,7 @@ pub async fn list_backends(state: &AppState, force_refresh: bool) -> BackendsPay
     // Fetch releases concurrently
     let mut release_futures = Vec::new();
     for spec in BACKEND_CATALOG {
-        release_futures.push(fetch_repo_release(state, spec.repo, force_refresh));
+        release_futures.push(fetch_repo_release(state, spec, force_refresh));
     }
     let releases = futures_util::future::join_all(release_futures).await;
 
@@ -469,7 +581,7 @@ pub async fn install_backend_variant(
         .find(|v| v.id == variant_id)
         .ok_or_else(|| format!("Unknown variant: {}", variant_id))?;
 
-    let rel = fetch_repo_release(state, spec.repo, true)
+    let rel = fetch_repo_release(state, spec, true)
         .await
         .ok_or_else(|| format!("Could not fetch latest release for {}", spec.repo))?;
 
@@ -561,13 +673,21 @@ pub async fn install_backend_variant(
         },
     );
 
-    // Extract all zips into install_dir
-    for zip_path in &zips_to_extract {
-        extract_zip(zip_path, &install_dir)?;
+    // Extract all archives (.zip, .tar.bz2, .tar.gz) into install_dir
+    for archive_path in &zips_to_extract {
+        extract_archive(archive_path, &install_dir)?;
     }
     let _ = fs::remove_dir_all(&temp_dir);
 
     let executable_path = find_binary_in_dir(&install_dir, spec.primary_binary)
+        .or_else(|| {
+            if spec.id == "sherpa-onnx" {
+                find_binary_in_dir(&install_dir, "sherpa-onnx-offline.exe")
+                    .or_else(|| find_binary_in_dir(&install_dir, "sherpa-onnx-offline-tts.exe"))
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| install_dir.join(spec.primary_binary));
 
     let record = InstalledBackendRecord {
@@ -754,6 +874,37 @@ pub async fn download_file_stream(
     );
 
     Ok(file_downloaded)
+}
+
+fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    let lower = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
+        let file =
+            fs::File::open(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
+        let decoder = bzip2::read::BzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(dest_dir)
+            .map_err(|e| format!("Failed to extract .tar.bz2 archive: {}", e))?;
+        return Ok(());
+    }
+
+    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
+        let file =
+            fs::File::open(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
+        let decoder = flate2::read::GzDecoder::new(file);
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .unpack(dest_dir)
+            .map_err(|e| format!("Failed to extract .tar.gz archive: {}", e))?;
+        return Ok(());
+    }
+
+    extract_zip(archive_path, dest_dir)
 }
 
 fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {

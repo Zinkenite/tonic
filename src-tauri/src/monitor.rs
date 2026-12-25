@@ -219,6 +219,8 @@ fn detect_inference_processes(sys: &System) -> Vec<RunningInferenceProcess> {
         "lemonade",
         "ollama",
         "onnxruntime",
+        "sherpa-onnx",
+        "piper",
         "vllm",
         "koboldcpp",
     ];

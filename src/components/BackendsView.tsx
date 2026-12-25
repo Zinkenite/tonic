@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  AudioLines,
   CheckCircle2,
   Cpu,
   Download,
@@ -15,7 +16,9 @@ import {
   Server,
   Sparkles,
   Trash2,
+  Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   formatBytes,
@@ -59,7 +62,7 @@ const CATEGORY_META: Record<
   },
   audio: {
     title: "Audio",
-    subtitle: "Speech-to-text transcription and audio runtimes.",
+    subtitle: "Speech-to-text transcription and text-to-speech runtimes.",
     order: 2,
   },
   image: {
@@ -76,6 +79,27 @@ function renderBanner(card: BackendCardView) {
         <div className="h-12 rounded-lg bg-[#f4f3ee] text-[#141412] flex items-center justify-center gap-2 font-bold text-lg tracking-tight px-4">
           <Cpu className="w-5 h-5 text-[#141412]" />
           <span className="font-mono">llama.cpp</span>
+        </div>
+      );
+    case "ik_llama.cpp":
+      return (
+        <div className="h-12 rounded-lg bg-[#1d1712] border border-amber-500/35 text-[#fde68a] flex items-center justify-center gap-2 font-bold text-lg tracking-tight px-4">
+          <Zap className="w-5 h-5 text-amber-400" />
+          <span className="font-mono">ik_llama.cpp</span>
+        </div>
+      );
+    case "sherpa-onnx":
+      return (
+        <div className="h-12 rounded-lg bg-[#0e1920] border border-cyan-500/35 text-[#e0f2fe] flex items-center justify-center gap-2 font-bold text-base tracking-tight px-4">
+          <AudioLines className="w-5 h-5 text-cyan-400" />
+          <span className="font-mono">sherpa-onnx</span>
+        </div>
+      );
+    case "piper":
+      return (
+        <div className="h-12 rounded-lg bg-[#161a14] border border-lime-500/35 text-[#ecfccb] flex items-center justify-center gap-2 font-bold text-base tracking-tight px-4">
+          <Volume2 className="w-5 h-5 text-lime-400" />
+          <span className="font-mono">Piper TTS</span>
         </div>
       );
     case "onnxruntime-genai":

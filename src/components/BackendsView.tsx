@@ -16,6 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { Select } from "./Select";
 import {
   formatBytes,
   type BackendCardView,
@@ -43,38 +44,29 @@ interface BackendsViewProps {
 
 type BackendFilter = "all" | "installed" | "available" | "updates" | "custom";
 type CategoryFilter = "all" | "llm" | "audio" | "image" | "router";
-type SortMode = "recommended" | "name" | "size";
-
-interface FlatRuntimeItem {
-  card: BackendCardView;
-  variant: BackendVariantView;
-}
+type SortMode = "recommended" | "name" | "variants";
 
 const CATEGORY_META: Record<
   string,
-  { title: string; chipLabel: string; subtitle: string; order: number }
+  { title: string; subtitle: string; order: number }
 > = {
   llm: {
     title: "LLMS & TEXT",
-    chipLabel: "LLMs & Text",
     subtitle: "Chat, completion, embedding, vision, and reranking engines.",
     order: 0,
   },
   audio: {
     title: "AUDIO & SPEECH",
-    chipLabel: "Audio & Speech",
     subtitle: "Speech-to-text recognition and neural voice synthesis engines.",
     order: 1,
   },
   image: {
     title: "IMAGE GENERATION",
-    chipLabel: "Image Gen",
     subtitle: "Native local diffusion and image synthesis runtimes.",
     order: 2,
   },
   router: {
     title: "MODEL ROUTER",
-    chipLabel: "Router",
     subtitle: "Unified OpenAI/Anthropic proxy and on-demand hot-swapper.",
     order: 3,
   },
@@ -98,6 +90,9 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
   const [sortBy, setSortBy] = useState<SortMode>("recommended");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [selectedVariants, setSelectedVariants] = useState<
+    Record<string, string>
+  >({});
   const [showCustomModal, setShowCustomModal] = useState(false);
 
   const [customForm, setCustomForm] = useState({
@@ -112,71 +107,92 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
 
   const primaryGpuVendor = system?.gpus[0]?.vendor ?? null;
 
+  const pickActiveVariant = (card: BackendCardView): BackendVariantView => {
+    const manualId = selectedVariants[card.id];
+    if (manualId) {
+      const found = card.variants.find((v) => v.id === manualId);
+      if (found) return found;
+    }
+    if (filter === "updates") {
+      const upd = card.variants.find((v) => v.updateAvailable);
+      if (upd) return upd;
+    }
+    // Prefer an installed variant, then GPU-recommended variant, then first variant
+    const installed = card.variants.find((v) => v.installed);
+    if (installed) return installed;
+    if (primaryGpuVendor) {
+      const gpuMatch = card.variants.find(
+        (v) => v.recommendedVendor === primaryGpuVendor && v.assetName
+      );
+      if (gpuMatch) return gpuMatch;
+    }
+    return card.variants[0];
+  };
+
   const stats = useMemo(() => {
     const catalog = backends?.catalog ?? [];
-    let total = 0;
-    let installed = 0;
-    let available = 0;
+    let totalBackends = catalog.length;
+    let installedBackends = 0;
+    let installedVariants = 0;
+    let availableBackends = 0;
     let updates = 0;
+
     for (const c of catalog) {
-      for (const v of c.variants) {
-        total++;
-        if (v.installed) installed++;
-        else available++;
-        if (v.updateAvailable) updates++;
-      }
+      const instCount = c.variants.filter((v) => v.installed).length;
+      installedVariants += instCount;
+      if (instCount > 0) installedBackends++;
+      else availableBackends++;
+      if (c.variants.some((v) => v.updateAvailable)) updates++;
     }
+
     return {
-      total,
-      installed,
-      available,
+      totalBackends,
+      installedBackends,
+      installedVariants,
+      availableBackends,
       updates,
       custom: backends?.custom.length ?? 0,
     };
   }, [backends]);
 
-  const groupedRuntimes = useMemo(() => {
+  const groupedCatalog = useMemo(() => {
     const catalog = backends?.catalog ?? [];
-    const groups: Record<string, FlatRuntimeItem[]> = {};
+    const groups: Record<string, BackendCardView[]> = {};
 
     for (const card of catalog) {
       if (categoryFilter !== "all" && card.category !== categoryFilter) {
         continue;
       }
-      for (const variant of card.variants) {
-        if (filter === "installed" && !variant.installed) continue;
-        if (filter === "available" && variant.installed) continue;
-        if (filter === "updates" && !variant.updateAvailable) continue;
-        if (filter === "custom") continue;
+      const hasInstalled = card.variants.some((v) => v.installed);
+      const hasUpdate = card.variants.some((v) => v.updateAvailable);
 
-        if (!groups[card.category]) groups[card.category] = [];
-        groups[card.category].push({ card, variant });
-      }
+      if (filter === "installed" && !hasInstalled) continue;
+      if (filter === "available" && hasInstalled) continue;
+      if (filter === "updates" && !hasUpdate) continue;
+      if (filter === "custom") continue;
+
+      if (!groups[card.category]) groups[card.category] = [];
+      groups[card.category].push(card);
     }
 
     for (const key of Object.keys(groups)) {
       groups[key].sort((a, b) => {
-        if (sortBy === "name") {
-          const cmp = a.card.name.localeCompare(b.card.name);
-          return cmp !== 0
-            ? cmp
-            : a.variant.label.localeCompare(b.variant.label);
-        }
-        if (sortBy === "size") {
-          return (b.variant.assetSize ?? 0) - (a.variant.assetSize ?? 0);
-        }
-        // Recommended: installed first, then GPU match, then original order
-        const aInst = a.variant.installed ? 2 : 0;
-        const bInst = b.variant.installed ? 2 : 0;
-        const aRec =
-          primaryGpuVendor && a.variant.recommendedVendor === primaryGpuVendor
+        if (sortBy === "name") return a.name.localeCompare(b.name);
+        if (sortBy === "variants") return b.variants.length - a.variants.length;
+        // Recommended: installed backends first, then GPU-compatible, then catalog order
+        const aInst = a.variants.some((v) => v.installed) ? 2 : 0;
+        const bInst = b.variants.some((v) => v.installed) ? 2 : 0;
+        const aGpu =
+          primaryGpuVendor &&
+          a.variants.some((v) => v.recommendedVendor === primaryGpuVendor)
             ? 1
             : 0;
-        const bRec =
-          primaryGpuVendor && b.variant.recommendedVendor === primaryGpuVendor
+        const bGpu =
+          primaryGpuVendor &&
+          b.variants.some((v) => v.recommendedVendor === primaryGpuVendor)
             ? 1
             : 0;
-        return bInst + bRec - (aInst + aRec);
+        return bInst + bGpu - (aInst + aGpu);
       });
     }
 
@@ -237,14 +253,14 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
     count: number;
     dot?: boolean;
   }[] = [
-    { id: "all", label: "All Backends", count: stats.total },
+    { id: "all", label: "All Backends", count: stats.totalBackends },
     {
       id: "installed",
       label: "Installed",
-      count: stats.installed,
-      dot: stats.installed > 0,
+      count: stats.installedBackends,
+      dot: stats.installedBackends > 0,
     },
-    { id: "available", label: "Available", count: stats.available },
+    { id: "available", label: "Available", count: stats.availableBackends },
     { id: "updates", label: "Updates", count: stats.updates },
     { id: "custom", label: "Custom Servers", count: stats.custom },
   ];
@@ -257,8 +273,10 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
     { id: "router", label: "Router" },
   ];
 
-  const renderRuntimeCard = ({ card, variant }: FlatRuntimeItem) => {
-    const dlKey = `backend:${card.id}:${variant.id}`;
+  const renderBackendCard = (card: BackendCardView) => {
+    const active = pickActiveVariant(card);
+    const installedCount = card.variants.filter((v) => v.installed).length;
+    const dlKey = `backend:${card.id}:${active.id}`;
     const dl = downloads[dlKey];
     const isBusy =
       dl && (dl.status === "downloading" || dl.status === "extracting");
@@ -267,33 +285,38 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
         ? Math.min(100, Math.round((dl.downloadedBytes / dl.totalBytes) * 100))
         : 0;
     const isRecommended =
-      primaryGpuVendor && variant.recommendedVendor === primaryGpuVendor;
-    const versionTag = variant.installedVersion ?? variant.latestVersion ?? "—";
+      primaryGpuVendor && active.recommendedVendor === primaryGpuVendor;
+    const versionTag = active.installedVersion ?? active.latestVersion ?? "—";
+
+    const selectVariant = (variantId: string) => {
+      setSelectedVariants((prev) => ({ ...prev, [card.id]: variantId }));
+    };
 
     if (viewMode === "list") {
       return (
         <div
-          key={`${card.id}:${variant.id}`}
-          className="rounded-xl bg-[#131822] border border-[#1e2636] hover:border-[#2c384e] transition-colors px-4 py-3 flex items-center justify-between gap-4"
+          key={card.id}
+          className="rounded-xl bg-[#131822] border border-[#1e2636] hover:border-[#2c384e] transition-colors px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
         >
-          <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex-1 space-y-2">
             <div className="flex items-center gap-2.5 flex-wrap">
-              <span className="text-xs font-medium text-[#8a94a8]">
+              <h3 className="text-sm font-semibold text-[#f3f6fb]">
                 {card.name}
-              </span>
-              <span className="text-sm font-semibold text-[#f3f6fb]">
-                {variant.label}
-              </span>
+              </h3>
               <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[10px] text-[#9aa4b8]">
-                {variant.runtimeKind}
+                {active.runtimeKind}
               </span>
-              <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[10px] text-[#9aa4b8]">
+              <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[10px] text-[#c5cfe0]">
                 {versionTag}
               </span>
-              {variant.installed ? (
+              {installedCount > 0 ? (
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  {variant.externalDetected ? "Detected" : "Installed"}
+                  {active.externalDetected
+                    ? "Detected"
+                    : installedCount > 1
+                      ? `${installedCount} Installed`
+                      : "Installed"}
                 </span>
               ) : isRecommended ? (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-medium text-[#f5b038]">
@@ -302,22 +325,43 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 </span>
               ) : null}
             </div>
-            <p className="text-xs text-[#7f8a9f] mt-1 truncate">
-              {variant.description}
-            </p>
+
+            {/* Inline Variant Switcher */}
+            <div className="flex items-center flex-wrap gap-1.5">
+              {card.variants.map((v) => {
+                const isActive = v.id === active.id;
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => selectVariant(v.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                      isActive
+                        ? "bg-[#1e293d] text-[#f3f6fb] border-[#394d70]"
+                        : "bg-[#0e131c] text-[#7f8ca4] border-[#1c2434] hover:text-[#d5deed] hover:border-[#2a364d]"
+                    }`}
+                  >
+                    {v.installed && (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    )}
+                    <span>{v.label}</span>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            {variant.assetSize && (
+            {active.assetSize && (
               <span className="text-[11px] font-mono text-[#6b768c] mr-1">
-                {formatBytes(variant.assetSize)}
+                {formatBytes(active.assetSize)}
               </span>
             )}
-            {variant.installed ? (
+            {active.installed ? (
               <>
-                {variant.updateAvailable && (
+                {active.updateAvailable && (
                   <button
-                    onClick={() => onInstallVariant(card.id, variant.id)}
+                    onClick={() => onInstallVariant(card.id, active.id)}
                     disabled={Boolean(isBusy)}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-xs font-semibold cursor-pointer disabled:opacity-50"
                   >
@@ -325,19 +369,19 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                     <span>Update</span>
                   </button>
                 )}
-                {!variant.externalDetected && (
+                {!active.externalDetected && (
                   <button
-                    onClick={() => onUninstallVariant(card.id, variant.id)}
+                    onClick={() => onUninstallVariant(card.id, active.id)}
                     disabled={Boolean(isBusy)}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18202e] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#253044] text-xs text-[#c5cfe0] cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
-                    <span>Uninstall</span>
+                    <span>Remove</span>
                   </button>
                 )}
-                {variant.installDir && (
+                {active.installDir && (
                   <button
-                    onClick={() => onOpenFolder(variant.installDir!)}
+                    onClick={() => onOpenFolder(active.installDir!)}
                     className="p-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#253044] text-[#9aa4b8] hover:text-[#f3f6fb] cursor-pointer"
                     title="Open install folder"
                   >
@@ -347,15 +391,15 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
               </>
             ) : (
               <button
-                onClick={() => onInstallVariant(card.id, variant.id)}
-                disabled={Boolean(isBusy) || !variant.assetName}
+                onClick={() => onInstallVariant(card.id, active.id)}
+                disabled={Boolean(isBusy) || !active.assetName}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a2230] hover:bg-[#232d40] border border-[#2b364a] text-xs font-medium text-[#e6ecf5] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Download className="w-3.5 h-3.5 text-[#f5b038]" />
                 <span>
                   {isBusy
                     ? `${pct}%`
-                    : variant.assetName
+                    : active.assetName
                       ? "Install"
                       : "Unavailable"}
                 </span>
@@ -368,19 +412,28 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
 
     return (
       <div
-        key={`${card.id}:${variant.id}`}
+        key={card.id}
         className="rounded-xl bg-[#131822] border border-[#1e2636] hover:border-[#2c384e] transition-colors p-4 flex flex-col justify-between gap-3.5"
       >
-        <div className="space-y-2.5">
-          {/* Card Top Header: Family Name + Status Pill */}
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-[#8b95aa] truncate">
-              {card.name}
-            </span>
-            {variant.installed ? (
+        <div className="space-y-3">
+          {/* Card Header: Backend Name + Status Pill */}
+          <div className="flex items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h3 className="text-base font-semibold text-[#f3f6fb] tracking-tight truncate">
+                {card.name}
+              </h3>
+              <p className="text-[11px] text-[#78849b] mt-0.5 line-clamp-1">
+                {card.subtitle}
+              </p>
+            </div>
+            {installedCount > 0 ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400 shrink-0">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                {variant.externalDetected ? "Detected" : "Installed"}
+                {active.externalDetected && installedCount === 1
+                  ? "Detected"
+                  : installedCount > 1
+                    ? `${installedCount} Installed`
+                    : "Installed"}
               </span>
             ) : isRecommended ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-medium text-[#f5b038] shrink-0">
@@ -390,22 +443,40 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             ) : null}
           </div>
 
-          {/* Variant Title */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <h3 className="text-[15px] font-semibold text-[#f3f6fb] tracking-tight">
-              {variant.label}
-            </h3>
-            {variant.updateAvailable && variant.latestVersion && (
-              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                → {variant.latestVersion}
-              </span>
-            )}
+          {/* Variant Selector Pills */}
+          <div className="flex items-center flex-wrap gap-1.5">
+            {card.variants.map((v) => {
+              const isSelected = v.id === active.id;
+              const vDl = downloads[`backend:${card.id}:${v.id}`];
+              const vBusy =
+                vDl &&
+                (vDl.status === "downloading" || vDl.status === "extracting");
+              return (
+                <button
+                  key={v.id}
+                  type="button"
+                  onClick={() => selectVariant(v.id)}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                    isSelected
+                      ? "bg-[#1d273b] text-[#f3f6fb] border-[#384c70] shadow-xs"
+                      : "bg-[#0e131c] text-[#7e8ba3] border-[#1b2332] hover:text-[#d5deed] hover:border-[#2a364d]"
+                  }`}
+                >
+                  {vBusy ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-[#f5a623] animate-pulse" />
+                  ) : v.installed ? (
+                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  ) : null}
+                  <span>{v.label}</span>
+                </button>
+              );
+            })}
           </div>
 
-          {/* Compact Metadata Chips */}
+          {/* Selected Variant Metadata Chips */}
           <div className="flex items-center flex-wrap gap-1.5">
             <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[11px] text-[#aeb8cb]">
-              {variant.runtimeKind}
+              {active.runtimeKind}
             </span>
             <button
               onClick={() =>
@@ -422,25 +493,28 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[11px] text-[#c5cfe0]">
               {versionTag}
             </span>
+            {active.updateAvailable && active.latestVersion && (
+              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                → {active.latestVersion}
+              </span>
+            )}
           </div>
 
-          {/* Description */}
+          {/* Selected Variant Description */}
           <p className="text-xs text-[#8792a7] leading-relaxed">
-            {variant.description}
+            {active.description}
           </p>
 
           {/* Optional Technical Details */}
           {showTechnicalDetails && (
             <div className="p-2.5 rounded-lg bg-[#0d1118] border border-[#1d2534] text-[10px] font-mono text-[#7f8a9f] space-y-1 break-all">
-              <div>
-                Asset: {variant.assetName ?? "Not in latest release"}
-              </div>
-              {variant.companionAssetName && (
-                <div>Runtime: {variant.companionAssetName}</div>
+              <div>Asset: {active.assetName ?? "Not in latest release"}</div>
+              {active.companionAssetName && (
+                <div>Runtime: {active.companionAssetName}</div>
               )}
-              {variant.executablePath && (
+              {active.executablePath && (
                 <div className="text-emerald-400/85">
-                  Bin: {variant.executablePath}
+                  Bin: {active.executablePath}
                 </div>
               )}
             </div>
@@ -448,7 +522,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
 
           {/* Inline Download Progress */}
           {isBusy && (
-            <div className="pt-1">
+            <div className="pt-0.5">
               <div className="h-1.5 w-full bg-[#1e2636] rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#f5a623] transition-all"
@@ -470,72 +544,72 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
           )}
         </div>
 
-        {/* Footer: License & Size + Action Buttons */}
+        {/* Footer: License & Size + Action Buttons for Selected Variant */}
         <div className="pt-3 border-t border-[#1c2433] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 text-[11px] text-[#6d788e] min-w-0">
             <span className="inline-flex items-center gap-1 shrink-0">
               <Scale className="w-3 h-3 opacity-70" />
               {card.license}
             </span>
-            {variant.assetSize && (
+            {active.assetSize && (
               <span className="inline-flex items-center gap-1 font-mono shrink-0">
                 <HardDrive className="w-3 h-3 opacity-70" />
-                {formatBytes(variant.assetSize)}
+                {formatBytes(active.assetSize)}
               </span>
             )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {variant.installed ? (
+            {active.installed ? (
               <>
-                {variant.updateAvailable && (
+                {active.updateAvailable && (
                   <button
-                    onClick={() => onInstallVariant(card.id, variant.id)}
+                    onClick={() => onInstallVariant(card.id, active.id)}
                     disabled={Boolean(isBusy)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
                   >
                     <Download className="w-3 h-3" />
                     <span>Update</span>
                   </button>
                 )}
-                {!variant.externalDetected && (
+                {!active.externalDetected && (
                   <button
-                    onClick={() => onUninstallVariant(card.id, variant.id)}
+                    onClick={() => onUninstallVariant(card.id, active.id)}
                     disabled={Boolean(isBusy)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#18202e] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#253044] text-[11px] text-[#c5cfe0] transition-colors cursor-pointer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#18202e] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#253044] text-[11px] text-[#c5cfe0] transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
                     <span>Remove</span>
                   </button>
                 )}
-                {variant.externalDetected && (
+                {active.externalDetected && (
                   <span className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#171e2b] border border-[#232d40] text-[11px] text-[#9aa4b8]">
                     <CheckCircle2 className="w-3 h-3 text-emerald-400" />
                     PATH
                   </span>
                 )}
-                {variant.installDir && (
+                {active.installDir && (
                   <button
-                    onClick={() => onOpenFolder(variant.installDir!)}
+                    onClick={() => onOpenFolder(active.installDir!)}
                     className="p-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#253044] text-[#9aa4b8] hover:text-[#f3f6fb] transition-colors cursor-pointer"
                     title="Open install folder"
                   >
-                    <FolderOpen className="w-3 h-3" />
+                    <FolderOpen className="w-3.5 h-3.5" />
                   </button>
                 )}
               </>
             ) : (
               <button
-                onClick={() => onInstallVariant(card.id, variant.id)}
-                disabled={Boolean(isBusy) || !variant.assetName}
+                onClick={() => onInstallVariant(card.id, active.id)}
+                disabled={Boolean(isBusy) || !active.assetName}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a2230] hover:bg-[#242f42] border border-[#2b374c] text-xs font-medium text-[#e6ecf5] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Download className="w-3 h-3 text-[#f5b038]" />
                 <span>
                   {isBusy
                     ? "Installing..."
-                    : variant.assetName
-                      ? "Install"
+                    : active.assetName
+                      ? `Install ${card.variants.length > 1 ? active.label.split(" ")[0] : ""}`.trim()
                       : "Unavailable"}
                 </span>
               </button>
@@ -584,7 +658,6 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
           </div>
 
           <div className="mt-6 pt-5 border-t border-[#1c2332] space-y-4 px-1">
-            {/* Styled Toggle Switch */}
             <button
               type="button"
               onClick={() => onToggleTechnicalDetails(!showTechnicalDetails)}
@@ -636,16 +709,18 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 Backends
               </h1>
               <p className="text-xs text-[#8792a7] mt-1">
-                Install and manage local inference and media generation runtimes
-                directly from GitHub Releases.
+                Install and manage local inference engines directly from GitHub
+                Releases. Pick a hardware build inside each card.
               </p>
             </div>
             <div className="flex items-center gap-2">
               <div className="px-3 py-1.5 rounded-full bg-[#141a24] border border-[#212a3b] text-xs text-[#8f9ab0] font-medium">
-                <span className="text-[#e6ecf5]">{stats.installed}</span>{" "}
+                <span className="text-[#e6ecf5]">
+                  {stats.installedBackends}
+                </span>{" "}
                 Installed ·{" "}
-                <span className="text-[#e6ecf5]">{stats.available}</span>{" "}
-                Available
+                <span className="text-[#e6ecf5]">{stats.totalBackends}</span>{" "}
+                Engines
               </div>
               <button
                 onClick={onRefresh}
@@ -661,7 +736,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             </div>
           </div>
 
-          {/* Category Pill Bar + Sort + Grid/List Toggle */}
+          {/* Category Pill Bar + Styled Sort Dropdown + Grid/List Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-3 mb-7">
             <div className="inline-flex items-center gap-1 bg-[#111620] border border-[#1e2636] rounded-xl p-1">
               {categoryTabs.map((tab) => {
@@ -683,24 +758,19 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             </div>
 
             <div className="flex items-center gap-2">
-              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#121721] border border-[#1e2636] text-xs text-[#8b95aa]">
-                <span>Sort by:</span>
-                <select
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as SortMode)}
-                  className="bg-transparent text-[#e6ecf5] font-medium focus:outline-none cursor-pointer"
-                >
-                  <option value="recommended" className="bg-[#121721]">
-                    Recommended
-                  </option>
-                  <option value="name" className="bg-[#121721]">
-                    Name
-                  </option>
-                  <option value="size" className="bg-[#121721]">
-                    Download Size
-                  </option>
-                </select>
-              </div>
+              <Select
+                value={sortBy}
+                onChange={(v) => setSortBy(v as SortMode)}
+                prefix="Sort by:"
+                size="sm"
+                align="right"
+                className="w-[185px]"
+                options={[
+                  { value: "recommended", label: "Recommended" },
+                  { value: "name", label: "Name (A–Z)" },
+                  { value: "variants", label: "Most Builds" },
+                ]}
+              />
 
               <div className="inline-flex items-center bg-[#121721] border border-[#1e2636] rounded-lg p-0.5">
                 <button
@@ -729,10 +799,10 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             </div>
           </div>
 
-          {/* Runtime Category Sections */}
-          {groupedRuntimes.map(([category, items]) => {
-            const installedInGroup = items.filter(
-              (i) => i.variant.installed
+          {/* Backend Category Sections */}
+          {groupedCatalog.map(([category, cards]) => {
+            const installedInGroup = cards.filter((c) =>
+              c.variants.some((v) => v.installed)
             ).length;
             const meta = CATEGORY_META[category];
 
@@ -749,8 +819,8 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                   </div>
                   <span className="px-2.5 py-1 rounded-full bg-[#131822] border border-[#1f2838] text-[11px] text-[#8b95aa] shrink-0">
                     {installedInGroup > 0
-                      ? `${installedInGroup} runtime${installedInGroup === 1 ? "" : "s"} installed`
-                      : `${items.length} available`}
+                      ? `${installedInGroup} of ${cards.length} installed`
+                      : `${cards.length} engine${cards.length === 1 ? "" : "s"}`}
                   </span>
                 </div>
 
@@ -761,7 +831,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                       : "space-y-2.5"
                   }
                 >
-                  {items.map(renderRuntimeCard)}
+                  {cards.map(renderBackendCard)}
                 </div>
               </section>
             );
@@ -886,17 +956,17 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 <label className="block text-xs text-[#9aa4b8] mb-1">
                   Category
                 </label>
-                <select
+                <Select
                   value={customForm.category}
-                  onChange={(e) =>
-                    setCustomForm((f) => ({ ...f, category: e.target.value }))
+                  onChange={(val) =>
+                    setCustomForm((f) => ({ ...f, category: val }))
                   }
-                  className="w-full px-3 py-2 rounded-lg bg-[#0d1118] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
-                >
-                  <option value="llm">LLMs & Text</option>
-                  <option value="audio">Audio & Speech</option>
-                  <option value="image">Image Gen</option>
-                </select>
+                  options={[
+                    { value: "llm", label: "LLMs & Text" },
+                    { value: "audio", label: "Audio & Speech" },
+                    { value: "image", label: "Image Gen" },
+                  ]}
+                />
               </div>
             </div>
 

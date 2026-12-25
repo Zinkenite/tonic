@@ -19,7 +19,7 @@ import type {
 } from "./types";
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<AppTab>("backends");
+  const [activeTab, setActiveTab] = useState<AppTab>("models");
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [backends, setBackends] = useState<BackendsPayload | null>(null);
   const [backendsLoading, setBackendsLoading] = useState(false);

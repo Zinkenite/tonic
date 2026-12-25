@@ -62,12 +62,12 @@ export const TopBar: React.FC<TopBarProps> = ({
   }, []);
 
   const navItems: { id: AppTab; label: string; icon: React.ReactNode }[] = [
+    { id: "models", label: "Models", icon: <Box className="w-3.5 h-3.5" /> },
     {
       id: "backends",
       label: "Backends",
       icon: <Layers className="w-3.5 h-3.5" />,
     },
-    { id: "models", label: "Models", icon: <Box className="w-3.5 h-3.5" /> },
     {
       id: "monitor",
       label: "Monitor",

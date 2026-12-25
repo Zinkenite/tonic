@@ -296,7 +296,7 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#0d0d0c] text-[#ecebe4] overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-[#0b0e14] text-[#e6ecf5] overflow-hidden border border-[#1a2230]">
       <TopBar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -380,8 +380,8 @@ export const App: React.FC = () => {
         <div
           className={`fixed bottom-4 right-4 z-50 px-4 py-2.5 rounded-xl border text-xs font-medium shadow-2xl max-w-md ${
             toast.kind === "error"
-              ? "bg-[#241315] border-rose-500/40 text-rose-200"
-              : "bg-[#191916] border-[#e5c158]/40 text-[#f3e2a7]"
+              ? "bg-[#23141a] border-rose-500/40 text-rose-200"
+              : "bg-[#141a24] border-[#f5a623]/40 text-[#fde68a]"
           }`}
         >
           {toast.text}

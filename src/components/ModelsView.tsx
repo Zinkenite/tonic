@@ -313,11 +313,11 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   return (
     <div className="flex h-full min-h-0">
       {/* Left Sidebar */}
-      <aside className="w-56 shrink-0 bg-[#111110] border-r border-[#22221f] p-3.5 flex flex-col justify-between overflow-y-auto">
+      <aside className="w-56 shrink-0 bg-[#0f131b] border-r border-[#1c2332] p-3.5 flex flex-col justify-between overflow-y-auto">
         <div className="space-y-5">
           {/* Top Scope Filters */}
           <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#75736b] mb-2 px-2">
+            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
               Filters
             </div>
             <div className="space-y-0.5">
@@ -352,12 +352,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     onClick={() => setScope(item.id)}
                     className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                       active
-                        ? "bg-[#262317] text-[#f0cd66] border border-[#e5c158]/30"
-                        : "text-[#b6b4aa] hover:bg-[#1a1a17] border border-transparent"
+                        ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30"
+                        : "text-[#9aa4b8] hover:bg-[#161d29] border border-transparent"
                     }`}
                   >
                     <span>{item.label}</span>
-                    <span className="text-[11px] font-mono text-[#7c7a72]">
+                    <span className="text-[11px] font-mono text-[#687389]">
                       {item.count}
                     </span>
                   </button>
@@ -368,7 +368,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
           {/* Task Pills */}
           <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#75736b] mb-2 px-2">
+            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
               Task
             </div>
             <div className="flex flex-wrap gap-1.5 px-1">
@@ -409,8 +409,8 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     onClick={() => setTaskFilter(t.id)}
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
                       active
-                        ? "bg-[#2a271c] text-[#f0cd66] border border-[#e5c158]/35"
-                        : "bg-[#181816] text-[#9f9d94] border border-[#242420] hover:text-[#ecebe4]"
+                        ? "bg-[#2a271c] text-[#f5b038] border border-[#f5a623]/35"
+                        : "bg-[#151b26] text-[#9f9d94] border border-[#1e2636] hover:text-[#e6ecf5]"
                     }`}
                   >
                     {t.icon}
@@ -423,7 +423,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
           {/* Backends Filter */}
           <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#75736b] mb-2 px-2">
+            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
               Backends
             </div>
             <div className="flex flex-wrap gap-1.5 px-1">
@@ -441,13 +441,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     onClick={() => setBackendFilter(b.id)}
                     className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
                       active
-                        ? "bg-[#2a271c] text-[#f0cd66] border border-[#e5c158]/35"
-                        : "bg-[#181816] text-[#9f9d94] border border-[#242420] hover:text-[#ecebe4]"
+                        ? "bg-[#2a271c] text-[#f5b038] border border-[#f5a623]/35"
+                        : "bg-[#151b26] text-[#9f9d94] border border-[#1e2636] hover:text-[#e6ecf5]"
                     }`}
                   >
                     <span>{b.label}</span>
                     {b.id !== "all" && backendCounts[b.id] ? (
-                      <span className="text-[10px] text-[#75736b]">
+                      <span className="text-[10px] text-[#657086]">
                         {backendCounts[b.id]}
                       </span>
                     ) : null}
@@ -459,15 +459,15 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
           {/* Online Catalog Toggle */}
           <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#75736b] mb-2 px-2">
+            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
               Online Catalog
             </div>
-            <label className="flex items-center gap-2 px-2 py-1 text-xs text-[#b6b4aa] cursor-pointer select-none">
+            <label className="flex items-center gap-2 px-2 py-1 text-xs text-[#9aa4b8] cursor-pointer select-none">
               <input
                 type="checkbox"
                 checked={showHuggingFace}
                 onChange={(e) => setShowHuggingFace(e.target.checked)}
-                className="accent-[#e5c158]"
+                className="accent-[#f5a623]"
               />
               <span>Hugging Face Hub</span>
             </label>
@@ -475,19 +475,19 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
         </div>
 
         {/* Storage Footer */}
-        <div className="pt-4 mt-4 border-t border-[#22221f] px-1">
+        <div className="pt-4 mt-4 border-t border-[#1c2332] px-1">
           <div className="flex items-center justify-between text-[11px] mb-1.5">
-            <span className="text-[#8e8c83]">Storage</span>
-            <span className="font-mono text-[#c8c6bc]">
+            <span className="text-[#808ba0]">Storage</span>
+            <span className="font-mono text-[#aeb8cb]">
               {system
                 ? `${formatBytes(system.storage.usedBytes)} / ${formatBytes(system.storage.totalBytes)}`
                 : "—"}
             </span>
           </div>
-          <div className="h-1.5 w-full bg-[#22221e] rounded-full overflow-hidden">
+          <div className="h-1.5 w-full bg-[#1c2433] rounded-full overflow-hidden">
             <div
               className={`h-full transition-all ${
-                storagePct > 90 ? "bg-rose-500" : "bg-[#e5c158]"
+                storagePct > 90 ? "bg-rose-500" : "bg-[#f5a623]"
               }`}
               style={{ width: `${storagePct}%` }}
             />
@@ -496,18 +496,18 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       </aside>
 
       {/* Middle Model List Pane */}
-      <section className="w-[380px] shrink-0 bg-[#131312] border-r border-[#22221f] flex flex-col min-h-0">
-        <div className="p-4 border-b border-[#22221f] space-y-3">
+      <section className="w-[380px] shrink-0 bg-[#131312] border-r border-[#1c2332] flex flex-col min-h-0">
+        <div className="p-4 border-b border-[#1c2332] space-y-3">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-base font-semibold text-[#f4f3ec]">Models</h2>
-              <p className="text-[11px] text-[#7e7c74]">
+              <h2 className="text-base font-semibold text-[#f3f6fb]">Models</h2>
+              <p className="text-[11px] text-[#6e798f]">
                 {localModels.length} local · {filteredHf.length} online
               </p>
             </div>
             <button
               onClick={onRefreshModels}
-              className="p-1.5 rounded-lg bg-[#1a1a17] hover:bg-[#23231f] border border-[#2a2925] text-[#a5a399] hover:text-[#ecebe4] cursor-pointer"
+              className="p-1.5 rounded-lg bg-[#161d29] hover:bg-[#23231f] border border-[#232c3d] text-[#8e98ad] hover:text-[#e6ecf5] cursor-pointer"
               title="Rescan local model folders"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -521,12 +521,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="Search local & Hugging Face models..."
-              className="w-full pl-8 pr-8 py-2 rounded-lg bg-[#1a1a18] border border-[#2a2924] text-xs text-[#ecebe4] placeholder-[#727068] focus:outline-none focus:border-[#e5c158]/60"
+              className="w-full pl-8 pr-8 py-2 rounded-lg bg-[#161d29] border border-[#232c3d] text-xs text-[#e6ecf5] placeholder-[#727068] focus:outline-none focus:border-[#f5a623]/60"
             />
             {query && (
               <button
                 onClick={() => setQuery("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7a7870] hover:text-[#ecebe4] cursor-pointer"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#7a7870] hover:text-[#e6ecf5] cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -542,8 +542,8 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     onClick={() => setHfFormat(fmt)}
                     className={`px-2 py-0.5 rounded text-[10px] font-medium uppercase tracking-wide cursor-pointer ${
                       hfFormat === fmt
-                        ? "bg-[#2a271c] text-[#f0cd66] border border-[#e5c158]/35"
-                        : "bg-[#1a1a17] text-[#86847b] border border-[#242420] hover:text-[#d8d6cc]"
+                        ? "bg-[#2a271c] text-[#f5b038] border border-[#f5a623]/35"
+                        : "bg-[#161d29] text-[#86847b] border border-[#1e2636] hover:text-[#cfd8e8]"
                     }`}
                   >
                     {fmt}
@@ -556,7 +556,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
               onChange={(e) =>
                 setSortBy(e.target.value as "name" | "size" | "downloads")
               }
-              className="bg-[#1a1a18] border border-[#282723] rounded-md px-2 py-0.5 text-[11px] text-[#b6b4aa] focus:outline-none"
+              className="bg-[#161d29] border border-[#282723] rounded-md px-2 py-0.5 text-[11px] text-[#9aa4b8] focus:outline-none"
             >
               <option value="name">Name (A–Z)</option>
               <option value="size">Size</option>
@@ -573,7 +573,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             </div>
 
             {filteredLocal.length === 0 ? (
-              <div className="px-3 py-4 rounded-lg bg-[#161614] border border-dashed border-[#272622] text-xs text-[#7c7a72]">
+              <div className="px-3 py-4 rounded-lg bg-[#131822] border border-dashed border-[#272622] text-xs text-[#687389]">
                 No local models found yet. Pick a model from Hugging Face below
                 to download, or add an existing model folder in Settings.
               </div>
@@ -592,15 +592,15 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       }}
                       className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer border ${
                         isSelected
-                          ? "bg-[#262317] border-[#e5c158]/35"
-                          : "bg-transparent hover:bg-[#1a1a17] border-transparent"
+                          ? "bg-[#261e12] border-[#f5a623]/35"
+                          : "bg-transparent hover:bg-[#161d29] border-transparent"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0">
-                          <div className="text-xs font-medium text-[#f1f0e8] truncate flex items-center gap-1.5">
+                          <div className="text-xs font-medium text-[#f3f6fb] truncate flex items-center gap-1.5">
                             {m.favorite && (
-                              <Star className="w-3 h-3 text-[#e5c158] fill-[#e5c158] shrink-0" />
+                              <Star className="w-3 h-3 text-[#f5a623] fill-[#f5a623] shrink-0" />
                             )}
                             <span className="truncate">{m.name}</span>
                           </div>
@@ -614,7 +614,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                               <span>{formatBytes(m.sizeBytes)}</span>
                             )}
                             {m.quantization && (
-                              <span className="font-mono text-[10px] px-1 rounded bg-[#22221e] text-[#b4b2a8]">
+                              <span className="font-mono text-[10px] px-1 rounded bg-[#1c2433] text-[#b4b2a8]">
                                 {m.quantization}
                               </span>
                             )}
@@ -639,7 +639,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   Hugging Face Hub ({filteredHf.length})
                 </span>
                 {hfLoading && (
-                  <RefreshCw className="w-3 h-3 text-[#e5c158] animate-spin" />
+                  <RefreshCw className="w-3 h-3 text-[#f5a623] animate-spin" />
                 )}
               </div>
 
@@ -660,16 +660,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                         }}
                         className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer border ${
                           isSelected
-                            ? "bg-[#262317] border-[#e5c158]/35"
-                            : "bg-transparent hover:bg-[#1a1a17] border-transparent"
+                            ? "bg-[#261e12] border-[#f5a623]/35"
+                            : "bg-transparent hover:bg-[#161d29] border-transparent"
                         }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="min-w-0">
-                            <div className="text-xs font-medium text-[#ecebe4] truncate">
+                            <div className="text-xs font-medium text-[#e6ecf5] truncate">
                               {m.id}
                             </div>
-                            <div className="flex items-center gap-3 mt-1 text-[11px] text-[#85837b]">
+                            <div className="flex items-center gap-3 mt-1 text-[11px] text-[#737e94]">
                               <span className="inline-flex items-center gap-1">
                                 <Download className="w-3 h-3" />
                                 {formatCount(m.downloads)}
@@ -695,13 +695,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       </section>
 
       {/* Right Detail Pane */}
-      <main className="flex-1 overflow-y-auto p-6 bg-[#0f0f0e]">
+      <main className="flex-1 overflow-y-auto p-6 bg-[#0c1017]">
         {selectedLocal && !selectedHfRepoId ? (
           <div className="max-w-3xl">
             {/* Header */}
             <div className="flex items-start justify-between gap-4">
               <div>
-                <h1 className="text-xl font-semibold text-[#f4f3ec] break-all">
+                <h1 className="text-xl font-semibold text-[#f3f6fb] break-all">
                   {selectedLocal.name}
                 </h1>
                 <div className="flex items-center flex-wrap gap-2 mt-2 text-xs">
@@ -722,13 +722,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       Install {selectedLocal.backendId} backend
                     </button>
                   )}
-                  <span className="px-2 py-0.5 rounded bg-[#1b1b18] border border-[#2a2925] text-[#c8c6bc] font-mono">
+                  <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] text-[#aeb8cb] font-mono">
                     {selectedLocal.backendId}
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-[#1b1b18] border border-[#2a2925] text-[#a5a399] capitalize">
+                  <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] text-[#8e98ad] capitalize">
                     {selectedLocal.task}
                   </span>
-                  <span className="text-[#8e8c83] font-mono">
+                  <span className="text-[#808ba0] font-mono">
                     {formatBytes(selectedLocal.sizeBytes)}
                   </span>
                 </div>
@@ -764,7 +764,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       setActionBusy(false);
                     }
                   }}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#e5c158] hover:bg-[#efd073] text-[#111110] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0f131b] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Play className="w-3.5 h-3.5 fill-current" />
                   <span>{actionBusy ? "Loading..." : "Load"}</span>
@@ -773,12 +773,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
               <button
                 onClick={() => handleToggleFavorite(selectedLocal)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1a1a18] hover:bg-[#242420] border border-[#2b2a25] text-xs text-[#d6d4ca] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2636] border border-[#242e40] text-xs text-[#c5cfe0] cursor-pointer"
               >
                 <Star
                   className={`w-3.5 h-3.5 ${
                     selectedLocal.favorite
-                      ? "text-[#e5c158] fill-[#e5c158]"
+                      ? "text-[#f5a623] fill-[#f5a623]"
                       : ""
                   }`}
                 />
@@ -787,7 +787,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
               <button
                 onClick={() => onOpenFolder(selectedLocal.filePath)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1a1a18] hover:bg-[#242420] border border-[#2b2a25] text-xs text-[#d6d4ca] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2636] border border-[#242e40] text-xs text-[#c5cfe0] cursor-pointer"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
                 <span>Folder</span>
@@ -807,7 +807,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     setSelectedLocalId(null);
                   }
                 }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#1a1a18] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#2b2a25] text-xs text-[#d6d4ca] cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161d29] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#242e40] text-xs text-[#c5cfe0] cursor-pointer"
               >
                 <Trash2 className="w-3.5 h-3.5" />
                 <span>Delete</span>
@@ -815,7 +815,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             </div>
 
             {/* Detail Sub-tabs */}
-            <div className="flex items-center gap-5 border-b border-[#22221f] mt-6">
+            <div className="flex items-center gap-5 border-b border-[#1c2332] mt-6">
               {(
                 [
                   { id: "config", label: "Configuration" },
@@ -828,8 +828,8 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   onClick={() => setDetailTab(tab.id)}
                   className={`pb-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
                     detailTab === tab.id
-                      ? "border-[#e5c158] text-[#f4f3ec]"
-                      : "border-transparent text-[#85837b] hover:text-[#d6d4ca]"
+                      ? "border-[#f5a623] text-[#f3f6fb]"
+                      : "border-transparent text-[#737e94] hover:text-[#c5cfe0]"
                   }`}
                 >
                   {tab.label}
@@ -840,10 +840,10 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             {detailTab === "config" && (
               <div className="mt-5 space-y-4">
                 <div>
-                  <h3 className="text-sm font-semibold text-[#ecebe4]">
+                  <h3 className="text-sm font-semibold text-[#e6ecf5]">
                     Load settings
                   </h3>
-                  <p className="text-xs text-[#7e7c74] mt-0.5">
+                  <p className="text-xs text-[#6e798f] mt-0.5">
                     Saved directly into{" "}
                     <span className="font-mono">llama-swap-config.yaml</span>{" "}
                     and hot-reloaded.
@@ -852,7 +852,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
                 <div className="grid grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs text-[#9c9a90] mb-1.5">
+                    <label className="block text-xs text-[#8b95aa] mb-1.5">
                       Backend Engine
                     </label>
                     <select
@@ -861,7 +861,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                         setFormBackend(e.target.value);
                         setFormVariant("");
                       }}
-                      className="w-full px-3 py-2 rounded-lg bg-[#161614] border border-[#2a2924] text-xs text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                     >
                       {availableBackendOptions.map((b) => (
                         <option key={b.id} value={b.id}>
@@ -872,13 +872,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   </div>
 
                   <div>
-                    <label className="block text-xs text-[#9c9a90] mb-1.5">
+                    <label className="block text-xs text-[#8b95aa] mb-1.5">
                       Installed Variant
                     </label>
                     <select
                       value={formVariant}
                       onChange={(e) => setFormVariant(e.target.value)}
-                      className="w-full px-3 py-2 rounded-lg bg-[#161614] border border-[#2a2924] text-xs text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                     >
                       <option value="">Auto (first installed)</option>
                       {selectedBackendVariants.map((v) => (
@@ -892,7 +892,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
                 <div className="grid grid-cols-3 gap-4">
                   <div>
-                    <label className="block text-xs text-[#9c9a90] mb-1.5">
+                    <label className="block text-xs text-[#8b95aa] mb-1.5">
                       Context Size (-c)
                     </label>
                     <input
@@ -900,11 +900,11 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       value={formCtx}
                       onChange={(e) => setFormCtx(e.target.value)}
                       placeholder="e.g. 8192"
-                      className="w-full px-3 py-2 rounded-lg bg-[#161614] border border-[#2a2924] text-xs font-mono text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-[#9c9a90] mb-1.5">
+                    <label className="block text-xs text-[#8b95aa] mb-1.5">
                       GPU Layers (-ngl)
                     </label>
                     <input
@@ -912,11 +912,11 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       value={formGpuLayers}
                       onChange={(e) => setFormGpuLayers(e.target.value)}
                       placeholder="99"
-                      className="w-full px-3 py-2 rounded-lg bg-[#161614] border border-[#2a2924] text-xs font-mono text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-[#9c9a90] mb-1.5">
+                    <label className="block text-xs text-[#8b95aa] mb-1.5">
                       Idle Unload TTL (sec)
                     </label>
                     <input
@@ -924,40 +924,40 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       value={formTtl}
                       onChange={(e) => setFormTtl(e.target.value)}
                       placeholder="Default"
-                      className="w-full px-3 py-2 rounded-lg bg-[#161614] border border-[#2a2924] text-xs font-mono text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                     />
                   </div>
                 </div>
 
                 <div>
-                  <label className="block text-xs text-[#9c9a90] mb-1.5">
+                  <label className="block text-xs text-[#8b95aa] mb-1.5">
                     Additional backend CLI arguments
                   </label>
                   <input
                     value={formExtraArgs}
                     onChange={(e) => setFormExtraArgs(e.target.value)}
                     placeholder="Example: --flash-attn on --threads 8"
-                    className="w-full px-3 py-2.5 rounded-lg bg-[#161614] border border-[#2a2924] text-xs font-mono text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                    className="w-full px-3 py-2.5 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs text-[#9c9a90] mb-1.5">
+                  <label className="block text-xs text-[#8b95aa] mb-1.5">
                     Full custom command override{" "}
-                    <span className="text-[#6d6b64]">(optional)</span>
+                    <span className="text-[#5d687e]">(optional)</span>
                   </label>
                   <input
                     value={formCustomCmd}
                     onChange={(e) => setFormCustomCmd(e.target.value)}
                     placeholder="Leave blank to auto-generate command from backend"
-                    className="w-full px-3 py-2.5 rounded-lg bg-[#161614] border border-[#2a2924] text-xs font-mono text-[#ecebe4] focus:outline-none focus:border-[#e5c158]"
+                    className="w-full px-3 py-2.5 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                   />
                 </div>
 
                 <div className="flex items-center gap-2.5 pt-1">
                   <button
                     onClick={handleSaveConfig}
-                    className="px-4 py-2 rounded-lg bg-[#23231f] hover:bg-[#2d2c26] border border-[#36352e] text-xs font-medium text-[#f4f3ec] cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-[#23231f] hover:bg-[#2d2c26] border border-[#36352e] text-xs font-medium text-[#f3f6fb] cursor-pointer"
                   >
                     Save
                   </button>
@@ -969,7 +969,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                       setFormExtraArgs("");
                       setFormCustomCmd("");
                     }}
-                    className="px-4 py-2 rounded-lg bg-transparent hover:bg-[#191916] border border-[#262622] text-xs text-[#9f9d94] cursor-pointer"
+                    className="px-4 py-2 rounded-lg bg-transparent hover:bg-[#151b26] border border-[#20293a] text-xs text-[#9f9d94] cursor-pointer"
                   >
                     Reset to defaults
                   </button>
@@ -978,16 +978,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             )}
 
             {detailTab === "details" && (
-              <div className="mt-5 rounded-xl bg-[#151513] border border-[#242420] p-4 space-y-3 text-xs">
+              <div className="mt-5 rounded-xl bg-[#131822] border border-[#1e2636] p-4 space-y-3 text-xs">
                 <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#7f7d75]">Model ID</span>
-                  <span className="font-mono text-[#ecebe4]">
+                  <span className="text-[#6e798f]">Model ID</span>
+                  <span className="font-mono text-[#e6ecf5]">
                     {selectedLocal.id}
                   </span>
                 </div>
                 <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#7f7d75]">Format</span>
-                  <span className="font-mono text-[#ecebe4]">
+                  <span className="text-[#6e798f]">Format</span>
+                  <span className="font-mono text-[#e6ecf5]">
                     {selectedLocal.format}{" "}
                     {selectedLocal.quantization
                       ? `(${selectedLocal.quantization})`
@@ -995,14 +995,14 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   </span>
                 </div>
                 <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#7f7d75]">File Path</span>
-                  <span className="font-mono text-[#c5c3b9] break-all">
+                  <span className="text-[#6e798f]">File Path</span>
+                  <span className="font-mono text-[#b4bed1] break-all">
                     {selectedLocal.filePath}
                   </span>
                 </div>
                 <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#7f7d75]">API Model Name</span>
-                  <span className="font-mono text-[#e5c158]">
+                  <span className="text-[#6e798f]">API Model Name</span>
+                  <span className="font-mono text-[#f5a623]">
                     {selectedLocal.id}
                   </span>
                 </div>
@@ -1010,7 +1010,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             )}
 
             {detailTab === "yaml" && (
-              <pre className="mt-5 p-4 rounded-xl bg-[#131311] border border-[#242420] text-[11px] font-mono text-[#c9c7bd] overflow-x-auto leading-relaxed">
+              <pre className="mt-5 p-4 rounded-xl bg-[#10141d] border border-[#1e2636] text-[11px] font-mono text-[#c9c7bd] overflow-x-auto leading-relaxed">
                 {yamlPreview || "# No runnable models configured yet."}
               </pre>
             )}
@@ -1018,22 +1018,22 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
         ) : selectedHfRepoId ? (
           <div className="max-w-3xl">
             {hfDetailLoading ? (
-              <div className="flex items-center gap-2 text-xs text-[#8f8d84] py-12">
-                <RefreshCw className="w-4 h-4 animate-spin text-[#e5c158]" />
+              <div className="flex items-center gap-2 text-xs text-[#808ba0] py-12">
+                <RefreshCw className="w-4 h-4 animate-spin text-[#f5a623]" />
                 <span>Loading Hugging Face repository...</span>
               </div>
             ) : hfDetail ? (
               <div>
                 <div className="flex items-start justify-between gap-4">
                   <div>
-                    <h1 className="text-xl font-semibold text-[#f4f3ec] break-all">
+                    <h1 className="text-xl font-semibold text-[#f3f6fb] break-all">
                       {hfDetail.id}
                     </h1>
-                    <div className="flex items-center flex-wrap gap-2 mt-2 text-xs text-[#9c9a90]">
-                      <span className="px-2 py-0.5 rounded bg-[#1b1b18] border border-[#2a2925] font-mono text-[#d8d6cc]">
+                    <div className="flex items-center flex-wrap gap-2 mt-2 text-xs text-[#8b95aa]">
+                      <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] font-mono text-[#cfd8e8]">
                         {hfDetail.inferredBackend}
                       </span>
-                      <span className="px-2 py-0.5 rounded bg-[#1b1b18] border border-[#2a2925] capitalize">
+                      <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] capitalize">
                         {hfDetail.inferredTask}
                       </span>
                       <span className="inline-flex items-center gap-1">
@@ -1048,7 +1048,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                         onClick={() =>
                           openUrl(`https://huggingface.co/${hfDetail.id}`)
                         }
-                        className="inline-flex items-center gap-1 text-[#e5c158] hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 text-[#f5a623] hover:underline cursor-pointer"
                       >
                         <Globe className="w-3.5 h-3.5" />
                         <span>Hugging Face</span>
@@ -1060,16 +1060,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
                 {/* Files / Quantizations */}
                 <div className="mt-6">
-                  <h2 className="text-sm font-semibold text-[#ecebe4] mb-1">
+                  <h2 className="text-sm font-semibold text-[#e6ecf5] mb-1">
                     Downloadable Model Files ({hfDetail.files.length})
                   </h2>
-                  <p className="text-xs text-[#7e7c74] mb-4">
+                  <p className="text-xs text-[#6e798f] mb-4">
                     Pick a quantization to download directly into your Tonic
                     models directory.
                   </p>
 
                   {hfDetail.files.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-[#2a2924] bg-[#141412] p-6 text-xs text-[#8a8880]">
+                    <div className="rounded-xl border border-dashed border-[#232c3d] bg-[#111620] p-6 text-xs text-[#8a8880]">
                       No directly downloadable <code>.gguf</code>,{" "}
                       <code>.bin</code>, or <code>.onnx</code> files were found
                       at the top level of this repository.
@@ -1096,21 +1096,21 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                         return (
                           <div
                             key={f.rfilename}
-                            className="p-3.5 rounded-xl bg-[#151513] border border-[#242420] flex flex-col gap-2"
+                            className="p-3.5 rounded-xl bg-[#131822] border border-[#1e2636] flex flex-col gap-2"
                           >
                             <div className="flex items-center justify-between gap-3">
                               <div className="min-w-0">
                                 <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="text-xs font-mono text-[#f1f0e8] break-all">
+                                  <span className="text-xs font-mono text-[#f3f6fb] break-all">
                                     {f.rfilename}
                                   </span>
                                   {f.quantization && (
-                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#22221e] text-[#cfcdc3]">
+                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1c2433] text-[#cfcdc3]">
                                       {f.quantization}
                                     </span>
                                   )}
                                   {f.recommended && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#e5c158]/15 text-[#f0cd66] border border-[#e5c158]/30">
+                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#f5a623]/15 text-[#f5b038] border border-[#f5a623]/30">
                                       Recommended
                                     </span>
                                   )}
@@ -1138,7 +1138,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                                       f.size
                                     )
                                   }
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#e5c158] hover:bg-[#efd073] text-[#111110] text-xs font-semibold shrink-0 cursor-pointer"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0f131b] text-xs font-semibold shrink-0 cursor-pointer"
                                 >
                                   <Download className="w-3.5 h-3.5" />
                                   <span>Download</span>
@@ -1148,13 +1148,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
                             {isBusy && (
                               <div>
-                                <div className="h-1.5 w-full bg-[#242420] rounded-full overflow-hidden">
+                                <div className="h-1.5 w-full bg-[#1e2636] rounded-full overflow-hidden">
                                   <div
-                                    className="h-full bg-[#e5c158] transition-all"
+                                    className="h-full bg-[#f5a623] transition-all"
                                     style={{ width: `${pct}%` }}
                                   />
                                 </div>
-                                <div className="flex justify-between text-[10px] text-[#8f8d84] mt-1 font-mono">
+                                <div className="flex justify-between text-[10px] text-[#808ba0] mt-1 font-mono">
                                   <span>{pct}%</span>
                                   <span>
                                     {formatBytes(dl.downloadedBytes)} /{" "}
@@ -1177,9 +1177,9 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             )}
           </div>
         ) : (
-          <div className="h-full flex flex-col items-center justify-center text-center text-[#7c7a72] gap-3">
-            <Box className="w-10 h-10 text-[#35342e]" />
-            <div className="text-sm text-[#b8b6ac] font-medium">
+          <div className="h-full flex flex-col items-center justify-center text-center text-[#687389] gap-3">
+            <Box className="w-10 h-10 text-[#2d394f]" />
+            <div className="text-sm text-[#9aa4b8] font-medium">
               Select a model to inspect or download
             </div>
             <p className="text-xs max-w-sm">

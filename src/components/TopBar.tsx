@@ -1,15 +1,17 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
   Box,
   Check,
   Copy,
-  Cpu,
   Download,
+  Layers,
+  Minus,
   Play,
-  Search,
   Settings,
   Square,
+  Terminal,
   X,
 } from "lucide-react";
 import {
@@ -38,19 +40,34 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleRouter,
   downloads,
   onCancelDownload,
-  onFocusSearch,
 }) => {
   const [showDownloads, setShowDownloads] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [isMaximized, setIsMaximized] = useState(false);
 
   const downloadList = Object.values(downloads);
   const activeCount = downloadList.filter(
     (d) => d.status === "downloading" || d.status === "extracting"
   ).length;
 
+  useEffect(() => {
+    const win = getCurrentWindow();
+    win.isMaximized().then(setIsMaximized).catch(() => {});
+    const unlistenPromise = win.onResized(() => {
+      win.isMaximized().then(setIsMaximized).catch(() => {});
+    });
+    return () => {
+      unlistenPromise.then((u) => u()).catch(() => {});
+    };
+  }, []);
+
   const navItems: { id: AppTab; label: string; icon: React.ReactNode }[] = [
+    {
+      id: "backends",
+      label: "Backends",
+      icon: <Layers className="w-3.5 h-3.5" />,
+    },
     { id: "models", label: "Models", icon: <Box className="w-3.5 h-3.5" /> },
-    { id: "backends", label: "Backends", icon: <Cpu className="w-3.5 h-3.5" /> },
     {
       id: "monitor",
       label: "Monitor",
@@ -70,16 +87,45 @@ export const TopBar: React.FC<TopBarProps> = ({
     setTimeout(() => setCopied(false), 1500);
   };
 
+  const handleMinimize = () => {
+    getCurrentWindow().minimize().catch(() => {});
+  };
+
+  const handleToggleMaximize = () => {
+    getCurrentWindow().toggleMaximize().catch(() => {});
+  };
+
+  const handleClose = () => {
+    getCurrentWindow().close().catch(() => {});
+  };
+
   return (
-    <header className="h-12 shrink-0 bg-[#111110] border-b border-[#232320] px-4 flex items-center justify-between select-none relative z-30">
+    <header
+      data-tauri-drag-region
+      onDoubleClick={(e) => {
+        if (e.target === e.currentTarget) {
+          handleToggleMaximize();
+        }
+      }}
+      className="h-[52px] shrink-0 bg-[#0f131b] border-b border-[#1c2332] pl-4 pr-2 flex items-center justify-between gap-3 select-none relative z-30"
+    >
       {/* Left Brand */}
-      <div className="flex items-center gap-2.5 min-w-[180px]">
-        <div className="w-6 h-6 rounded-full bg-[#1b1a16] border border-[#d8b44c]/70 flex items-center justify-center shadow-sm">
-          <span className="text-xs font-extrabold text-[#f0cd66] tracking-tight">
+      <div
+        data-tauri-drag-region
+        className="flex items-center gap-2.5 min-w-[150px]"
+      >
+        <div
+          data-tauri-drag-region
+          className="w-7 h-7 rounded-full bg-[#151a24] border border-[#f5a623]/70 flex items-center justify-center shadow-[0_0_12px_rgba(245,166,35,0.14)]"
+        >
+          <span className="text-xs font-extrabold text-[#f5b038] tracking-tight pointer-events-none">
             T
           </span>
         </div>
-        <span className="text-sm font-semibold tracking-tight text-[#f4f3ec]">
+        <span
+          data-tauri-drag-region
+          className="text-sm font-semibold tracking-tight text-[#f3f6fb]"
+        >
           Tonic
         </span>
         <span
@@ -90,29 +136,24 @@ export const TopBar: React.FC<TopBarProps> = ({
           }
           className={`w-2 h-2 rounded-full transition-colors ${
             routerStatus?.running
-              ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.7)]"
-              : "bg-zinc-600"
+              ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
+              : "bg-slate-600"
           }`}
         />
-        {routerStatus?.running && routerStatus.runningModels.length > 0 && (
-          <span className="text-[11px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
-            {routerStatus.runningModels.length} loaded
-          </span>
-        )}
       </div>
 
       {/* Center Nav Pill */}
-      <nav className="flex items-center gap-1 bg-[#171715] border border-[#262622] rounded-full p-1">
+      <nav className="flex items-center gap-1 bg-[#141a24] border border-[#20293a] rounded-xl p-1">
         {navItems.map((item) => {
           const active = activeTab === item.id;
           return (
             <button
               key={item.id}
               onClick={() => onSelectTab(item.id)}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-all cursor-pointer ${
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium transition-all cursor-pointer ${
                 active
-                  ? "bg-[#282722] text-[#f5f3e8] shadow-sm border border-[#3a3830]"
-                  : "text-[#9c9a90] hover:text-[#e4e2d8] border border-transparent"
+                  ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30 shadow-xs"
+                  : "text-[#8e98ad] hover:text-[#e6ecf5] hover:bg-[#1a2230] border border-transparent"
               }`}
             >
               {item.icon}
@@ -122,96 +163,112 @@ export const TopBar: React.FC<TopBarProps> = ({
         })}
       </nav>
 
-      {/* Right Controls */}
-      <div className="flex items-center gap-2 min-w-[260px] justify-end">
-        <button
-          onClick={onFocusSearch}
-          className="flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#171715] border border-[#262622] text-xs text-[#8f8d84] hover:text-[#dfddd3] hover:border-[#35342e] transition-colors cursor-pointer"
-          title="Jump to search (Ctrl+K)"
-        >
-          <Search className="w-3.5 h-3.5" />
-          <span>Search</span>
-          <kbd className="text-[10px] px-1 py-0.2 rounded bg-[#22221e] text-[#8f8d84] font-mono">
-            Ctrl+K
-          </kbd>
-        </button>
-
+      {/* Right Controls + Window Buttons */}
+      <div className="flex items-center gap-2">
+        {/* Router Status Pill (click copies /v1 URL) */}
         {routerStatus && (
-          <div className="flex items-center bg-[#171715] border border-[#262622] rounded-md overflow-hidden">
-            <button
-              onClick={onToggleRouter}
-              disabled={routerBusy}
-              className={`flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
-                routerStatus.running
-                  ? "text-emerald-300 hover:bg-emerald-500/10"
-                  : "text-[#e5c158] hover:bg-[#e5c158]/10"
+          <button
+            onClick={handleCopyEndpoint}
+            title={`Click to copy API URL: ${routerStatus.endpointUrl}`}
+            className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#141a24] hover:bg-[#1a2230] border border-[#222c3e] text-xs text-[#9aa4b8] hover:text-[#e6ecf5] transition-colors cursor-pointer"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                routerStatus.running ? "bg-emerald-400" : "bg-slate-500"
               }`}
-              title={
-                routerStatus.running
-                  ? "Stop llama-swap router"
-                  : "Start llama-swap router"
-              }
-            >
-              {routerStatus.running ? (
-                <>
-                  <Square className="w-3 h-3 fill-current" />
-                  <span>Stop</span>
-                </>
-              ) : (
-                <>
-                  <Play className="w-3 h-3 fill-current" />
-                  <span>Start Router</span>
-                </>
-              )}
-            </button>
-            <button
-              onClick={handleCopyEndpoint}
-              className="px-2 py-1 border-l border-[#262622] text-[#9c9a90] hover:text-[#ecebe4] hover:bg-[#22221e] transition-colors cursor-pointer"
-              title={`Copy API URL: ${routerStatus.endpointUrl}`}
-            >
-              {copied ? (
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-            </button>
-          </div>
+            />
+            <span>
+              {copied
+                ? "Copied /v1 URL"
+                : routerStatus.running
+                  ? `Router: Running${routerStatus.runningModels.length > 0 ? ` (${routerStatus.runningModels.length})` : ""}`
+                  : "Router: Stopped"}
+            </span>
+            {copied ? (
+              <Check className="w-3 h-3 text-emerald-400" />
+            ) : (
+              <Copy className="w-3 h-3 text-[#657086]" />
+            )}
+          </button>
         )}
+
+        {/* Primary Router CTA */}
+        {routerStatus && (
+          <button
+            onClick={onToggleRouter}
+            disabled={routerBusy}
+            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+              routerStatus.running
+                ? "bg-[#1a2230] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/35 border border-[#293448] text-[#d5deed]"
+                : "bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] shadow-[0_1px_12px_rgba(245,166,35,0.22)]"
+            }`}
+            title={
+              routerStatus.running
+                ? "Stop llama-swap router"
+                : "Start llama-swap router"
+            }
+          >
+            {routerStatus.running ? (
+              <>
+                <Square className="w-3 h-3 fill-current" />
+                <span>Stop Router</span>
+              </>
+            ) : (
+              <>
+                <Play className="w-3 h-3 fill-current" />
+                <span>Start Router</span>
+              </>
+            )}
+          </button>
+        )}
+
+        {/* Logs Shortcut */}
+        <button
+          onClick={() => onSelectTab("monitor")}
+          className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
+            activeTab === "monitor"
+              ? "bg-[#261e12] border-[#f5a623]/30 text-[#f5b038]"
+              : "bg-[#141a24] border-[#222c3e] text-[#8e98ad] hover:text-[#e6ecf5] hover:bg-[#1a2230]"
+          }`}
+          title="Router & Backend Logs"
+        >
+          <Terminal className="w-3.5 h-3.5" />
+        </button>
 
         {/* Downloads Popover Trigger */}
         <div className="relative">
           <button
             onClick={() => setShowDownloads((v) => !v)}
-            className={`relative p-1.5 rounded-md border transition-colors cursor-pointer ${
+            className={`relative p-1.5 rounded-lg border transition-colors cursor-pointer ${
               activeCount > 0
-                ? "bg-[#e5c158]/15 border-[#e5c158]/40 text-[#f0cd66]"
-                : "bg-[#171715] border-[#262622] text-[#9c9a90] hover:text-[#ecebe4]"
+                ? "bg-[#261e12] border-[#f5a623]/40 text-[#f5b038]"
+                : "bg-[#141a24] border-[#222c3e] text-[#8e98ad] hover:text-[#e6ecf5] hover:bg-[#1a2230]"
             }`}
             title="Downloads"
           >
             <Download className="w-3.5 h-3.5" />
             {activeCount > 0 && (
-              <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#e5c158] text-[#111110] text-[10px] font-bold flex items-center justify-center">
+              <span className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-[#f5a623] text-[#0b0e14] text-[10px] font-bold flex items-center justify-center">
                 {activeCount}
               </span>
             )}
           </button>
 
           {showDownloads && (
-            <div className="absolute right-0 mt-2 w-80 bg-[#161614] border border-[#2b2a26] rounded-xl shadow-2xl p-3 z-50">
+            <div className="absolute right-0 mt-2 w-80 bg-[#121721] border border-[#242e40] rounded-xl shadow-2xl p-3 z-50">
               <div className="flex items-center justify-between mb-2">
-                <span className="text-xs font-semibold text-[#ecebe4]">
+                <span className="text-xs font-semibold text-[#f3f6fb]">
                   Downloads
                 </span>
                 <button
                   onClick={() => setShowDownloads(false)}
-                  className="text-[#8f8d84] hover:text-[#ecebe4] cursor-pointer"
+                  className="text-[#808ba0] hover:text-[#f3f6fb] cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
               {downloadList.length === 0 ? (
-                <p className="text-xs text-[#7c7a72] py-4 text-center">
+                <p className="text-xs text-[#6c778c] py-4 text-center">
                   No recent downloads.
                 </p>
               ) : (
@@ -227,38 +284,38 @@ export const TopBar: React.FC<TopBarProps> = ({
                     return (
                       <div
                         key={dl.id}
-                        className="p-2 rounded-lg bg-[#1d1d1a] border border-[#2a2925]"
+                        className="p-2.5 rounded-lg bg-[#171d29] border border-[#232c3d]"
                       >
                         <div className="flex items-start justify-between gap-2">
-                          <span className="text-xs text-[#ecebe4] font-medium truncate">
+                          <span className="text-xs text-[#e6ecf5] font-medium truncate">
                             {dl.label}
                           </span>
                           {(dl.status === "downloading" ||
                             dl.status === "extracting") && (
                             <button
                               onClick={() => onCancelDownload(dl.id)}
-                              className="text-[#8f8d84] hover:text-rose-400 cursor-pointer shrink-0"
+                              className="text-[#808ba0] hover:text-rose-400 cursor-pointer shrink-0"
                               title="Cancel download"
                             >
                               <X className="w-3.5 h-3.5" />
                             </button>
                           )}
                         </div>
-                        <div className="mt-1.5 h-1.5 w-full bg-[#2a2925] rounded-full overflow-hidden">
+                        <div className="mt-1.5 h-1.5 w-full bg-[#242d3e] rounded-full overflow-hidden">
                           <div
                             className={`h-full transition-all ${
                               dl.status === "error"
                                 ? "bg-rose-500"
                                 : dl.status === "done"
                                   ? "bg-emerald-400"
-                                  : "bg-[#e5c158]"
+                                  : "bg-[#f5a623]"
                             }`}
                             style={{
                               width: `${dl.status === "done" ? 100 : pct}%`,
                             }}
                           />
                         </div>
-                        <div className="mt-1 flex items-center justify-between text-[11px] text-[#8f8d84]">
+                        <div className="mt-1 flex items-center justify-between text-[11px] text-[#808ba0]">
                           <span className="capitalize">
                             {dl.status === "extracting"
                               ? "Extracting archive..."
@@ -282,6 +339,31 @@ export const TopBar: React.FC<TopBarProps> = ({
               )}
             </div>
           )}
+        </div>
+
+        {/* Integrated Window Controls */}
+        <div className="flex items-center pl-1.5 ml-1 border-l border-[#1f2736] gap-0.5">
+          <button
+            onClick={handleMinimize}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#808ba0] hover:text-[#f3f6fb] hover:bg-[#1a2230] transition-colors cursor-pointer"
+            title="Minimize"
+          >
+            <Minus className="w-3.5 h-3.5" />
+          </button>
+          <button
+            onClick={handleToggleMaximize}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#808ba0] hover:text-[#f3f6fb] hover:bg-[#1a2230] transition-colors cursor-pointer"
+            title={isMaximized ? "Restore" : "Maximize"}
+          >
+            <span className="w-3 h-3 rounded-[2px] border-[1.5px] border-current inline-block" />
+          </button>
+          <button
+            onClick={handleClose}
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-[#808ba0] hover:text-white hover:bg-rose-500/80 transition-colors cursor-pointer"
+            title="Close"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
         </div>
       </div>
     </header>

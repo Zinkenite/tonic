@@ -3,6 +3,7 @@ name = "tonic"
 version = "0.1.0"
 description = "Tonic — Local AI model and inference server manager powered by llama-swap"
 authors = ["Tonic"]
+license = "GPL-3.0"
 edition = "2021"
 
 [lib]

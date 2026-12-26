@@ -2,6 +2,7 @@
   "name": "tonic",
   "private": true,
   "version": "0.1.0",
+  "license": "GPL-3.0",
   "description": "Lightweight local AI model & server manager powered by llama-swap",
   "type": "module",
   "scripts": {

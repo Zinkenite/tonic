@@ -8,7 +8,7 @@
 
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0f172a?style=flat-square&logo=windows)](https://github.com/Zinkenite/tonic/releases)
 [![Built with Tauri](https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React-f59e0b?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
-[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-22c55e?style=flat-square)](LICENSE)
 
 <br />
 
@@ -154,4 +154,4 @@ Or invoke Tauri directly with `pnpm tauri build`.
 
 ## License
 
-Tonic is released under the [MIT License](LICENSE).
+Tonic is released under the [GNU General Public License v3.0](LICENSE).

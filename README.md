@@ -1,78 +1,157 @@
+<div align="center">
+
+<img src="src-tauri/icons/128x128@2x.png" alt="Tonic Icon" width="96" height="96" />
+
 # Tonic
 
-**Tonic** is a lightweight Windows desktop control plane for local AI models and inference servers, powered by [`llama-swap`](https://github.com/mostlygeek/llama-swap).
+**A lightweight Windows desktop control plane for local AI models and inference servers, powered by [llama-swap](https://github.com/mostlygeek/llama-swap).**
 
-Tonic writes your model and backend settings to a configuration that llama-swap watches. Once the router is running, you can close Tonic and keep using your models from other apps.
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0f172a?style=flat-square&logo=windows)](https://github.com/Zinkenite/tonic/releases)
+[![Built with Tauri](https://img.shields.io/badge/Tauri%20v2-Rust%20%2B%20React-f59e0b?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22c55e?style=flat-square)](LICENSE)
 
-## Download & Install
+<br />
 
-1. Download the latest Windows installer (`Tonic_*_x64-setup.exe`) from the **Releases** page.
-2. Run the installer (installs per-user, no administrator prompt required).
-3. Launch **Tonic**.
+<img src="docs/screenshots/chat.png" alt="Tonic Chat Interface" width="100%" />
 
-> **Windows SmartScreen note:** Early releases are not yet code-signed. If Windows Defender SmartScreen displays *"Windows protected your PC"*, click **More info** → **Run anyway**.
+</div>
 
-### System Requirements
-- **OS:** Windows 10 or Windows 11 (64-bit)
-- **Runtime:** Microsoft Edge WebView2 (pre-installed on Windows 11 and most Windows 10 systems)
-- **GPU (optional):** NVIDIA (CUDA), AMD (ROCm / Vulkan), Intel (SYCL / Vulkan), or CPU-only
+---
 
-### Quick Start
-1. **Backends:** Install `llama-swap` and an inference backend (such as `llama.cpp`) directly from the **Backends** tab.
-2. **Models:** Download a model from Hugging Face in the **Models** tab, or point **Settings** at an existing local models folder containing supported files such as GGUF weights.
-3. **Run & Chat:** Start the router in the **Monitor** tab (or top bar) and start chatting in the **Chat** tab, or connect any OpenAI-compatible client to your local `llama-swap` endpoint.
+## Overview
 
-### Running without the desktop app
+Tonic separates **configuration** from **inference**. Rather than running a heavy resident daemon, Tonic installs upstream inference runtimes, discovers your local weights without duplicating files, and maintains a clean `llama-swap-config.yaml` behind a single OpenAI- and Anthropic-compatible endpoint (`http://127.0.0.1:8080/v1`).
 
-Choose **Settings > Router lifecycle** and save. Start the router once from Tonic, then connect your client to the configured endpoint (default `http://127.0.0.1:8080/v1`).
+Model loading, hot-swapping, startup preloading, and idle VRAM eviction all stay inside `llama-swap` — so your saved routes keep serving requests even after you close the Tonic desktop window.
 
-| Mode | What happens when Tonic closes |
+## Highlights
+
+- **Single-Endpoint Hot-Swapping** — Route chat, vision, embeddings, speech-to-text, and image generation through one local URL with automatic hot-reloads, startup preloading, idle unload TTLs, and flexible concurrency modes (`Single Model`, `1 per Task`, `Multi-Model`, plus per-model `Co-exist` and `Exclusive` overrides).
+- **One-Click Backend Manager** — Install and update upstream Windows x64 binaries directly from GitHub Releases with automatic CUDA runtime DLL bundling, hardware-aware variant selection, and support for custom inference servers.
+- **Zero-Duplicate Model Library & Hardware Advisor** — Reuse existing Hugging Face Hub, LM Studio, or custom model folders in place. Browse Hugging Face with GGUF VRAM/RAM fit estimates, automatic `mmproj` vision projector pairing, Quick Setup presets, and opt-in `llama-bench` hardware calibration.
+- **Built-In Local Chat** — Fast streaming interface with Markdown and syntax highlighting, template-aware reasoning/thinking controls, image attachments for vision models, per-chat sampling controls, TTFT and tok/s metrics, and local conversation history.
+- **Live Telemetry & Router Diagnostics** — Real-time GPU VRAM, utilization, temperature, and power monitoring (NVML with DXGI/WMI fallback), CPU/RAM/disk usage, active model and process controls, live proxy/upstream log streaming, generated YAML inspection, and one-click inference tests.
+- **Independent Background Operation** — Leave `llama-swap` running after closing Tonic (or enable **Session only** to stop it on exit), and optionally start the router headlessly on Windows sign-in.
+- **Opt-In Local MCP Server** — Expose a loopback Streamable HTTP [Model Context Protocol](https://modelcontextprotocol.io) endpoint (`http://127.0.0.1:18080/mcp`) while Tonic is open so AI coding agents can inspect and configure local models and routes.
+
+## Screenshots
+
+### Models & Hardware Advisor
+Inspect GGUF memory budgets, apply Quick Setup presets, tune context length and KV cache quantization (`Q8_0` / `Q4_0` + Flash Attention), pair vision projectors, and discover models on Hugging Face.
+
+<img src="docs/screenshots/models.png" alt="Tonic Models and Hardware Advisor" width="100%" />
+
+### Inference Backends
+Manage upstream builds for LLMs, audio, and image generation with automatic GPU variant recommendations and executable verification.
+
+<img src="docs/screenshots/backends.png" alt="Tonic Backends Catalog" width="100%" />
+
+### Live Monitor & Logs
+Track GPU/CPU/RAM/disk usage, inspect active models and inference processes, stream `llama-swap` proxy and upstream logs, or view the generated YAML configuration.
+
+<img src="docs/screenshots/monitor.png" alt="Tonic Monitor and Live Logs" width="100%" />
+
+### Settings & Concurrency Control
+Configure model scan directories, router host/port, idle unload TTL, Windows startup behavior, concurrency groups, Hugging Face authentication, and the optional MCP server.
+
+<img src="docs/screenshots/settings.png" alt="Tonic Settings" width="100%" />
+
+## Supported Backends
+
+| Backend | Category | Tasks | Windows x64 Variants |
+| --- | --- | --- | --- |
+| [**llama-swap**](https://github.com/mostlygeek/llama-swap) | Router | Unified OpenAI & Anthropic proxy | Native x64 |
+| [**llama.cpp**](https://github.com/ggml-org/llama.cpp) | LLM | Chat, completion, vision (`mmproj`), embeddings | CUDA 12.4, CUDA 13.5, ROCm, SYCL, CPU |
+| [**ik_llama.cpp**](https://github.com/Thireus/ik_llama.cpp) | LLM | IQ quantizations & fast CPU+GPU MoE offloading | CUDA 12, CUDA 13, CPU (AVX2) |
+| [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) | Audio | Speech-to-text transcription | CUDA 12.4, CUDA 11.8, CPU |
+| [**Sherpa-ONNX**](https://github.com/k2-fsa/sherpa-onnx) | Audio | Parakeet, Moonshine, SenseVoice STT & Kokoro/VITS TTS | CUDA 12, CUDA 13, CPU |
+| [**stable-diffusion.cpp**](https://github.com/leejet/stable-diffusion.cpp) | Image | Flux, SDXL, SD3.5 image generation | CUDA 12, Vulkan, CPU |
+
+You can also register any **Custom Server** with a custom executable path, argument template (`{model}`, `{port}`), and health check endpoint.
+
+## Installation
+
+1. Download the latest Windows installer (`Tonic_*_x64-setup.exe`) from [**GitHub Releases**](https://github.com/Zinkenite/tonic/releases).
+2. Run the installer (per-user install, no administrator prompt required).
+3. Open Tonic, install `llama-swap` and an inference backend (such as `llama.cpp`) from the **Backends** tab, then point **Settings** at your existing model folders or download models in **Models -> Discover**.
+
+> [!NOTE]
+> Early releases are not yet Authenticode-signed. If Windows Defender SmartScreen displays a prompt, click **More info** -> **Run anyway**. Signed in-app updates are supported automatically via Tauri's updater.
+
+### Router Lifecycle Modes
+
+Configure how `llama-swap` behaves when Tonic closes in **Settings**:
+
+| Mode | Behavior when Tonic closes |
 | --- | --- |
-| Independent (default) | llama-swap keeps serving requests until stopped. |
-| Session only | Tonic stops the router it launched during this session. |
-| Windows startup | The router stays running. At sign-in, a short-lived launcher starts llama-swap without opening the desktop app. |
+| **Independent** *(default)* | `llama-swap` keeps serving requests in the background until stopped. |
+| **Session only** | Tonic stops the router it launched during the current session on exit. |
+| **Windows startup** | A headless launcher starts `llama-swap` at Windows sign-in without opening the UI. |
 
-After reopening Tonic, a surviving router appears as external. You can still view logs and manage models. To stop the process, use **Monitor > Processes** or its original terminal. Changing lifecycle mode does not take ownership of an existing external router.
+## Connecting External Clients
 
-### Configuring a model
+Once the router is running, point any OpenAI-compatible SDK, editor extension, or CLI tool at `http://127.0.0.1:8080/v1` using any model ID shown in Tonic:
 
-- In **Backends**, choose a default variant for each runtime. **Check executable** tests whether the program launches. Use **Monitor** to test actual inference.
-- Under **Models > Configuration**, select an inference profile for a supported llama.cpp backend, choose **Apply to draft**, review the context, parallel slots, variant, concurrency and idle timeout, then **Save**. VRAM estimates are approximate. Tonic does not evict other models based on them.
-- Use **Auto** to follow the backend default. Choosing a specific variant pins that model to it. If the variant disappears, reinstall it or switch back to Auto.
-- llama-swap handles loading, swapping and idle unloading. A zero idle timeout disables idle eviction. **Stop waiting** ends Tonic's wait for readiness. The router can still finish loading the model.
-
-Sherpa transcription runs through a standalone `tonic-sherpa.exe` adapter. If an older configuration references `tonic.exe --sherpa-proxy`, open Tonic once to regenerate it.
-
-## Features
-
-- **Backends Catalog (`Backends`):** Download, update, and uninstall official Windows releases directly from GitHub (`llama.cpp` CUDA/CPU/ROCm/SYCL with automatic `cudart` DLL bundling, `ik_llama.cpp`, `whisper.cpp`, `sherpa-onnx`, `stable-diffusion.cpp`, and `llama-swap`), or register custom local server binaries.
-- **Models & Hugging Face Hub (`Models`):** 3-pane model manager showing your local `.gguf`, Whisper `.bin`, and ONNX models alongside live Hugging Face search, quantization/file picker, streaming downloads with progress & cancel, live model status, and per-model CLI/context/GPU-layer configuration.
-- **Built-in Chat (`Chat`):** Multi-thread local chat with streaming responses, markdown & syntax highlighting, reasoning display, and image/audio support.
-- **Router & Hardware Monitor (`Monitor`):** Start/stop `llama-swap` (`--watch-config`), view live CPU / RAM / NVIDIA VRAM & temperature telemetry, inspect active loaded models & local AI processes, and stream real-time router/backend logs.
-- **Zero-Duplicate Storage (`Settings`):** Point Tonic at existing model directories without duplicating weights.
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen3-14B-Q4_K_M",
+    "messages": [{ "role": "user", "content": "Hello from Tonic!" }]
+  }'
+```
 
 ## Development
 
 ### Prerequisites
-- [Rust](https://rustup.rs/) (`rustc` / `cargo`)
-- [Node.js](https://nodejs.org/) + `pnpm`
-- [`llama-swap`](https://github.com/mostlygeek/llama-swap) (`winget install mostlygeek.llama-swap` or install directly inside Tonic's Backends tab)
 
-### Run in dev mode
+- **Windows 10/11 (x64)** with WebView2 Runtime
+- **Node.js 22+** and **pnpm 10**
+- **Rust (stable)** with the MSVC toolchain
+
+### Run Locally
+
 ```powershell
 pnpm install
 pnpm tauri dev
 ```
 
-### Build release installer
+### Verification
+
 ```powershell
-pnpm tauri build
+# Frontend typecheck and production bundle
+pnpm exec tsc --noEmit
+pnpm build
+
+# Rust tests, formatting, and lints
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 ```
-Or use the interactive Windows build helper:
+
+### Build Executable or Installer
+
+Use the interactive build helper from the repository root:
+
 ```powershell
-.\build.ps1
+# Executable only (no installer bundle)
+.\build.ps1 -Choice 1
+
+# Executable + NSIS installer
+.\build.ps1 -Choice 2
 ```
+
+Or invoke Tauri directly with `pnpm tauri build`.
+
+## Data & Storage Layout
+
+| Path | Purpose |
+| --- | --- |
+| `%APPDATA%\Tonic\` | Settings, model overrides, installed backend registry, chat history, and generated `llama-swap-config.yaml` |
+| `%LOCALAPPDATA%\Tonic\backends\` | Extracted upstream backend binaries and bundled runtime DLLs |
+| `%LOCALAPPDATA%\Tonic\adapters\` | Standalone `tonic-sherpa.exe` adapter provisioned on demand |
+| `%USERPROFILE%\.tonic\models\` | Default download folder for Hugging Face models (configurable) |
 
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
+Tonic is released under the [MIT License](LICENSE).

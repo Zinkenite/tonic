@@ -1,0 +1,66 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Frontend typecheck
+        run: pnpm exec tsc --noEmit
+
+      - name: Run Rust unit tests
+        run: |
+          cargo test --manifest-path src-tauri/adapters/tonic-sherpa/Cargo.toml --locked --target-dir src-tauri/target/adapters
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build and publish Tauri installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Tonic v__VERSION__"
+          releaseBody: |
+            ## Tonic v__VERSION__
+
+            Download and run `Tonic___VERSION___x64-setup.exe` to install Tonic for your user account.
+
+            > **Note:** Early releases are not yet code-signed. If Windows Defender SmartScreen shows a warning, click **More info** -> **Run anyway**.
+          releaseDraft: true
+          prerelease: false

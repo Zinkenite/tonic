@@ -1,3 +1,4 @@
+use crate::archives::{extract_archive_with_progress, format_fs_io_error};
 use crate::state::{
     AppState, CachedReleaseInfo, CustomBackend, DownloadProgressEvent, InstalledBackendRecord,
     ReleaseAssetInfo,
@@ -7,11 +8,10 @@ use futures_util::StreamExt;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
+use tokio::io::AsyncWriteExt;
+use tokio_util::sync::CancellationToken;
 use walkdir::WalkDir;
 
 #[derive(Debug, Clone)]
@@ -34,6 +34,8 @@ pub struct BackendSpec {
     pub repo: &'static str,
     pub license: &'static str,
     pub primary_binary: &'static str,
+    pub routable: bool,
+    pub runtime_note: Option<&'static str>,
     pub variants: &'static [VariantSpec],
 }
 
@@ -46,6 +48,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         repo: "mostlygeek/llama-swap",
         license: "MIT",
         primary_binary: "llama-swap.exe",
+        routable: false,
+        runtime_note: None,
         variants: &[VariantSpec {
             id: "win-x64",
             label: "Windows x64",
@@ -64,6 +68,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         repo: "ggml-org/llama.cpp",
         license: "MIT",
         primary_binary: "llama-server.exe",
+        routable: true,
+        runtime_note: None,
         variants: &[
             VariantSpec {
                 id: "cuda-12.4",
@@ -120,6 +126,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         repo: "Thireus/ik_llama.cpp",
         license: "MIT",
         primary_binary: "llama-server.exe",
+        routable: true,
+        runtime_note: None,
         variants: &[
             VariantSpec {
                 id: "cuda-12",
@@ -151,44 +159,6 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         ],
     },
     BackendSpec {
-        id: "onnxruntime-genai",
-        name: "ONNX Runtime GenAI",
-        category: "llm",
-        subtitle: "Microsoft ONNX generative inference runtime for CUDA, WinML, and CPU",
-        repo: "microsoft/onnxruntime-genai",
-        license: "MIT",
-        primary_binary: "onnxruntime-genai.dll",
-        variants: &[
-            VariantSpec {
-                id: "cuda",
-                label: "CUDA",
-                runtime_kind: "Library",
-                description: "ONNX Runtime GenAI with NVIDIA CUDA acceleration.",
-                asset_pattern: r"^onnxruntime-genai-.*-win-x64-cuda\.zip$",
-                companion_asset_pattern: None,
-                recommended_vendor: Some("NVIDIA"),
-            },
-            VariantSpec {
-                id: "winml",
-                label: "WinML / DirectML",
-                runtime_kind: "Library",
-                description: "Cross-vendor Windows ML / DirectML acceleration for NVIDIA, AMD, Intel, and NPUs.",
-                asset_pattern: r"^onnxruntime-genai-.*-win-x64-winml\.zip$",
-                companion_asset_pattern: None,
-                recommended_vendor: None,
-            },
-            VariantSpec {
-                id: "cpu",
-                label: "CPU",
-                runtime_kind: "Library",
-                description: "Standard CPU ONNX Runtime GenAI package.",
-                asset_pattern: r"^onnxruntime-genai-.*-win-x64\.zip$",
-                companion_asset_pattern: None,
-                recommended_vendor: None,
-            },
-        ],
-    },
-    BackendSpec {
         id: "whisper.cpp",
         name: "whisper.cpp",
         category: "audio",
@@ -196,6 +166,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         repo: "ggml-org/whisper.cpp",
         license: "MIT",
         primary_binary: "whisper-server.exe",
+        routable: true,
+        runtime_note: None,
         variants: &[
             VariantSpec {
                 id: "cuda-12.4",
@@ -217,10 +189,10 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
             },
             VariantSpec {
                 id: "cpu",
-                label: "CPU (Win32)",
+                label: "CPU (x64)",
                 runtime_kind: "Native",
-                description: "Portable CPU whisper.cpp binaries with no GPU requirement.",
-                asset_pattern: r"^whisper-bin-Win32\.zip$",
+                description: "Portable Windows x64 CPU whisper.cpp binaries with no GPU requirement.",
+                asset_pattern: r"^whisper-bin-x64\.zip$",
                 companion_asset_pattern: None,
                 recommended_vendor: None,
             },
@@ -234,6 +206,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         repo: "k2-fsa/sherpa-onnx",
         license: "Apache-2.0",
         primary_binary: "sherpa-onnx-offline-websocket-server.exe",
+        routable: true,
+        runtime_note: None,
         variants: &[
             VariantSpec {
                 id: "cuda-12",
@@ -265,24 +239,6 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         ],
     },
     BackendSpec {
-        id: "piper",
-        name: "Piper TTS",
-        category: "audio",
-        subtitle: "Ultra-fast local neural text-to-speech engine powered by ONNX",
-        repo: "rhasspy/piper",
-        license: "MIT",
-        primary_binary: "piper.exe",
-        variants: &[VariantSpec {
-            id: "cpu",
-            label: "CPU (Windows x64)",
-            runtime_kind: "Native",
-            description: "Portable native piper.exe with bundled ONNX Runtime and espeak-ng data for instant CPU TTS.",
-            asset_pattern: r"^piper_windows_amd64\.zip$",
-            companion_asset_pattern: None,
-            recommended_vendor: None,
-        }],
-    },
-    BackendSpec {
         id: "stable-diffusion.cpp",
         name: "stable-diffusion.cpp",
         category: "image",
@@ -290,6 +246,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         repo: "leejet/stable-diffusion.cpp",
         license: "MIT",
         primary_binary: "sd-server.exe",
+        routable: true,
+        runtime_note: None,
         variants: &[
             VariantSpec {
                 id: "cuda-12",
@@ -324,6 +282,25 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct VariantRuntimeStatus {
+    /// `"ready"` or `"warning"`
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackendCliCaps {
+    #[serde(default)]
+    pub tuning: u32,
+    pub supports_fit: bool,
+    pub supports_fa_value: bool,
+    pub supports_kv_quant: bool,
+    pub supports_mmproj: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BackendVariantView {
     pub id: String,
     pub label: String,
@@ -340,11 +317,14 @@ pub struct BackendVariantView {
     pub executable_path: Option<String>,
     pub update_available: bool,
     pub external_detected: bool,
+    pub runtime_status: Option<VariantRuntimeStatus>,
+    pub cli_caps: Option<BackendCliCaps>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackendCardView {
+    pub auto_variant: Option<String>,
     pub id: String,
     pub name: String,
     pub category: String,
@@ -352,6 +332,8 @@ pub struct BackendCardView {
     pub repo: String,
     pub license: String,
     pub primary_binary: String,
+    pub routable: bool,
+    pub runtime_note: Option<String>,
     pub release_url: Option<String>,
     pub variants: Vec<BackendVariantView>,
 }
@@ -382,6 +364,20 @@ pub fn variant_key(backend_id: &str, variant_id: &str) -> String {
     format!("{}:{}", backend_id, variant_id)
 }
 
+fn asset_regex(pattern: &'static str) -> Result<Regex, regex::Error> {
+    static CACHE: std::sync::LazyLock<
+        std::collections::HashMap<&'static str, Result<Regex, regex::Error>>,
+    > = std::sync::LazyLock::new(|| {
+        BACKEND_CATALOG
+            .iter()
+            .flat_map(|b| b.variants)
+            .flat_map(|v| [Some(v.asset_pattern), v.companion_asset_pattern])
+            .flatten()
+            .map(|p| (p, Regex::new(p)))
+            .collect()
+    });
+    CACHE.get(pattern).expect("catalog regex").clone()
+}
 pub async fn fetch_repo_release(
     state: &AppState,
     spec: &BackendSpec,
@@ -400,7 +396,13 @@ pub async fn fetch_repo_release(
     }
 
     let url = format!("https://api.github.com/repos/{}/releases?per_page=10", repo);
-    let resp = state.http_client.get(&url).send().await.ok()?;
+    let resp = state
+        .http_client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -409,7 +411,7 @@ pub async fn fetch_repo_release(
     let variant_regexes: Vec<Regex> = spec
         .variants
         .iter()
-        .filter_map(|v| Regex::new(v.asset_pattern).ok())
+        .filter_map(|v| asset_regex(v.asset_pattern).ok())
         .collect();
 
     // Prefer the newest release that matches at least one configured variant asset pattern
@@ -451,13 +453,21 @@ pub async fn fetch_repo_release(
     Some(info)
 }
 
-pub async fn list_backends(state: &AppState, force_refresh: bool) -> BackendsPayload {
+pub async fn list_backends(
+    state: &AppState,
+    force_refresh: bool,
+    local_only: bool,
+) -> BackendsPayload {
     // Fetch releases concurrently
     let mut release_futures = Vec::new();
     for spec in BACKEND_CATALOG {
         release_futures.push(fetch_repo_release(state, spec, force_refresh));
     }
-    let releases = futures_util::future::join_all(release_futures).await;
+    let releases = if local_only {
+        vec![None; BACKEND_CATALOG.len()]
+    } else {
+        futures_util::future::join_all(release_futures).await
+    };
 
     let installed_map = state
         .installed_backends
@@ -472,38 +482,30 @@ pub async fn list_backends(state: &AppState, force_refresh: bool) -> BackendsPay
     let detected_llama_swap = crate::llama_swap::detect_llama_swap_binary(state);
 
     let mut catalog = Vec::new();
-    for (spec, rel_opt) in BACKEND_CATALOG.iter().zip(releases.into_iter()) {
+    for (spec, rel_opt) in BACKEND_CATALOG.iter().zip(releases) {
         let mut variants = Vec::new();
         for v in spec.variants {
             let key = variant_key(spec.id, v.id);
             let rec = installed_map.get(&key);
 
-            let re = Regex::new(v.asset_pattern).ok();
-            let comp_re = v.companion_asset_pattern.and_then(|p| Regex::new(p).ok());
+            let re = asset_regex(v.asset_pattern).ok();
+            let comp_re = v.companion_asset_pattern.and_then(|p| asset_regex(p).ok());
 
             let matched_asset = rel_opt.as_ref().and_then(|rel| {
-                re.as_ref().and_then(|r| {
-                    rel.assets
-                        .iter()
-                        .find(|a| r.is_match(&a.name))
-                        .cloned()
-                })
+                re.as_ref()
+                    .and_then(|r| rel.assets.iter().find(|a| r.is_match(&a.name)).cloned())
             });
             let matched_companion = rel_opt.as_ref().and_then(|rel| {
-                comp_re.as_ref().and_then(|r| {
-                    rel.assets
-                        .iter()
-                        .find(|a| r.is_match(&a.name))
-                        .cloned()
-                })
+                comp_re
+                    .as_ref()
+                    .and_then(|r| rel.assets.iter().find(|a| r.is_match(&a.name)).cloned())
             });
 
             let latest_version = rel_opt.as_ref().map(|r| r.tag_name.clone());
 
             let (installed, installed_version, install_dir, executable_path, external_detected) =
                 if let Some(r) = rec {
-                    let exists = Path::new(&r.executable_path).exists()
-                        || Path::new(&r.install_dir).exists();
+                    let exists = Path::new(&r.executable_path).is_file();
                     (
                         exists,
                         Some(r.version.clone()),
@@ -530,6 +532,71 @@ pub async fn list_backends(state: &AppState, force_refresh: bool) -> BackendsPay
                 _ => false,
             };
 
+            let runtime_status = if rec.is_some() && !installed {
+                Some(VariantRuntimeStatus {
+                    level: "warning".into(),
+                    message: "Missing executable. Reinstall this variant.".into(),
+                })
+            } else if installed
+                && cuda_requirement(v.id).is_some_and(|required| {
+                    crate::nvidia::cuda_version().is_none_or(|driver| driver < required)
+                })
+            {
+                Some(VariantRuntimeStatus{level:"warning".into(),message:"CUDA compatibility could not be confirmed. Check your NVIDIA driver or select another variant.".into()})
+            } else if spec.id == "sherpa-onnx" {
+                let bin_dir = executable_path
+                    .as_deref()
+                    .and_then(|p| Path::new(p).parent());
+                crate::llama_swap::inspect_sherpa_cuda_dlls(state, bin_dir, Some(v.id)).map(
+                    |status| {
+                        let cublas_name = format!("cublasLt64_{}.dll", status.cuda_major);
+                        if status.is_gpu_ready() {
+                            VariantRuntimeStatus {
+                                level: "ready".to_string(),
+                                message: format!(
+                                    "GPU ready — CUDA {} and cuDNN 9 DLLs detected.",
+                                    status.cuda_major
+                                ),
+                            }
+                        } else if status.has_cublas && !status.has_cudnn {
+                            VariantRuntimeStatus {
+                                level: "warning".to_string(),
+                                message: format!(
+                                    "GPU unavailable — CUDA {} detected, but cuDNN 9 (cudnn64_9.dll) was not found. Tonic will run on CPU until cuDNN 9 is installed.",
+                                    status.cuda_major
+                                ),
+                            }
+                        } else if !status.has_cublas && status.has_cudnn {
+                            VariantRuntimeStatus {
+                                level: "warning".to_string(),
+                                message: format!(
+                                    "GPU unavailable — cuDNN 9 detected, but CUDA {} ({}) was not found. Tonic will run on CPU until CUDA {} is installed.",
+                                    status.cuda_major, cublas_name, status.cuda_major
+                                ),
+                            }
+                        } else {
+                            VariantRuntimeStatus {
+                                level: "warning".to_string(),
+                                message: format!(
+                                    "GPU unavailable — missing CUDA {} ({}) and cuDNN 9 (cudnn64_9.dll). Tonic will run on CPU until installed.",
+                                    status.cuda_major, cublas_name
+                                ),
+                            }
+                        }
+                    },
+                )
+            } else {
+                None
+            };
+
+            let cli_caps = if installed && spec.category == "llm" {
+                executable_path
+                    .as_deref()
+                    .and_then(|p| probe_binary_cli_caps(state, p))
+            } else {
+                None
+            };
+
             variants.push(BackendVariantView {
                 id: v.id.to_string(),
                 label: v.label.to_string(),
@@ -546,10 +613,14 @@ pub async fn list_backends(state: &AppState, force_refresh: bool) -> BackendsPay
                 executable_path,
                 update_available,
                 external_detected,
+                runtime_status,
+                cli_caps,
             });
         }
 
         catalog.push(BackendCardView {
+            auto_variant: find_installed_backend_binary_and_variant(state, spec.id, None)
+                .and_then(|(_, v)| v),
             id: spec.id.to_string(),
             name: spec.name.to_string(),
             category: spec.category.to_string(),
@@ -557,6 +628,8 @@ pub async fn list_backends(state: &AppState, force_refresh: bool) -> BackendsPay
             repo: spec.repo.to_string(),
             license: spec.license.to_string(),
             primary_binary: spec.primary_binary.to_string(),
+            routable: spec.routable,
+            runtime_note: spec.runtime_note.map(|s| s.to_string()),
             release_url: rel_opt.as_ref().map(|r| r.html_url.clone()),
             variants,
         });
@@ -585,7 +658,7 @@ pub async fn install_backend_variant(
         .await
         .ok_or_else(|| format!("Could not fetch latest release for {}", spec.repo))?;
 
-    let re = Regex::new(variant.asset_pattern).map_err(|e| e.to_string())?;
+    let re = asset_regex(variant.asset_pattern).map_err(|e| e.to_string())?;
     let main_asset = rel
         .assets
         .iter()
@@ -599,7 +672,7 @@ pub async fn install_backend_variant(
         })?;
 
     let companion_asset = variant.companion_asset_pattern.and_then(|pat| {
-        Regex::new(pat)
+        asset_regex(pat)
             .ok()
             .and_then(|cre| rel.assets.iter().find(|a| cre.is_match(&a.name)).cloned())
     });
@@ -610,21 +683,26 @@ pub async fn install_backend_variant(
         .map_err(|e| e.to_string())?
         .backends_dir
         .clone();
-    let install_dir = PathBuf::from(&backends_dir).join(backend_id).join(variant_id);
-    fs::create_dir_all(&install_dir).map_err(|e| e.to_string())?;
+    let install_dir = PathBuf::from(&backends_dir)
+        .join(backend_id)
+        .join(variant_id);
 
-    let dl_id = format!("backend:{}:{}", backend_id, variant_id);
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = state.active_downloads.lock() {
-        map.insert(dl_id.clone(), cancel_flag.clone());
-    }
-
+    let dl_id = format!("backend:{backend_id}:{variant_id}");
+    let job = state.active_downloads.reserve(&dl_id, &install_dir)?;
+    let parent = install_dir.parent().ok_or("Missing backend parent")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let workspace = tempfile::Builder::new()
+        .prefix(".tonic-")
+        .tempdir_in(parent)
+        .map_err(|e| e.to_string())?;
+    let stage = workspace.path().join("stage");
+    fs::create_dir(&stage).map_err(|e| e.to_string())?;
     let label = format!("{} ({}) {}", spec.name, variant.label, rel.tag_name);
     let total_bytes = main_asset.size + companion_asset.as_ref().map(|c| c.size).unwrap_or(0);
 
     let mut downloaded_so_far = 0u64;
-    let temp_dir = install_dir.join(".tmp");
-    let _ = fs::create_dir_all(&temp_dir);
+    let temp_dir = workspace.path().join("archives");
+    fs::create_dir_all(&temp_dir).map_err(|e| e.to_string())?;
 
     let mut zips_to_extract = Vec::new();
     let mut assets_to_fetch = vec![main_asset];
@@ -633,6 +711,9 @@ pub async fn install_backend_variant(
     }
 
     for asset in assets_to_fetch {
+        if Path::new(&asset.name).file_name() != Some(asset.name.as_ref()) {
+            return Err("Invalid release filename".into());
+        }
         let zip_path = temp_dir.join(&asset.name);
         let res = download_file_stream(
             app,
@@ -645,20 +726,21 @@ pub async fn install_backend_variant(
             &label,
             downloaded_so_far,
             total_bytes,
-            &cancel_flag,
+            &job.token,
+            asset.size,
         )
         .await;
 
-        if let Err(err) = res {
-            let _ = fs::remove_dir_all(&temp_dir);
-            if let Ok(mut map) = state.active_downloads.lock() {
-                map.remove(&dl_id);
-            }
-            return Err(err);
-        }
+        res?;
         downloaded_so_far += asset.size;
         zips_to_extract.push(zip_path);
     }
+
+    let archive_sizes: Vec<u64> = zips_to_extract
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let total_extract_bytes: u64 = archive_sizes.iter().sum();
 
     let _ = app.emit(
         "download-progress",
@@ -666,29 +748,78 @@ pub async fn install_backend_variant(
             id: dl_id.clone(),
             kind: "backend".to_string(),
             label: label.clone(),
-            downloaded_bytes: total_bytes,
-            total_bytes,
+            downloaded_bytes: 0,
+            total_bytes: total_extract_bytes,
             status: "extracting".to_string(),
             error: None,
         },
     );
 
-    // Extract all archives (.zip, .tar.bz2, .tar.gz) into install_dir
-    for archive_path in &zips_to_extract {
-        extract_archive(archive_path, &install_dir)?;
-    }
-    let _ = fs::remove_dir_all(&temp_dir);
+    // Extract all archives (.zip, .tar.bz2, .tar.gz) into install_dir with live progress
+    let extract_app = app.clone();
+    let extract_dl_id = dl_id.clone();
+    let extract_label = label.clone();
+    let extract_install_dir = stage.clone();
+    let token = job.token.clone();
+    let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut completed_before = 0u64;
+        for (archive_path, archive_size) in
+            zips_to_extract.iter().zip(archive_sizes.iter().copied())
+        {
+            if token.is_cancelled() {
+                return Err("Download cancelled".to_string());
+            }
+            extract_archive_with_progress(
+                &token,
+                archive_path,
+                &extract_install_dir,
+                |done, total| {
+                    let scaled = if total > 0 && archive_size > 0 {
+                        ((done as u128 * archive_size as u128) / total as u128) as u64
+                    } else {
+                        done.min(archive_size)
+                    };
+                    let current = (completed_before + scaled).min(total_extract_bytes);
+                    let _ = extract_app.emit(
+                        "download-progress",
+                        DownloadProgressEvent {
+                            id: extract_dl_id.clone(),
+                            kind: "backend".to_string(),
+                            label: extract_label.clone(),
+                            downloaded_bytes: current,
+                            total_bytes: total_extract_bytes,
+                            status: "extracting".to_string(),
+                            error: None,
+                        },
+                    );
+                },
+            )?;
+            completed_before = completed_before.saturating_add(archive_size);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("Archive extraction task failed: {}", e))?;
 
-    let executable_path = find_binary_in_dir(&install_dir, spec.primary_binary)
+    extract_res?;
+    let executable_path = find_binary_in_dir(&stage, spec.primary_binary)
         .or_else(|| {
             if spec.id == "sherpa-onnx" {
-                find_binary_in_dir(&install_dir, "sherpa-onnx-offline.exe")
-                    .or_else(|| find_binary_in_dir(&install_dir, "sherpa-onnx-offline-tts.exe"))
+                find_binary_in_dir(&stage, "sherpa-onnx-offline.exe")
+                    .or_else(|| find_binary_in_dir(&stage, "sherpa-onnx-offline-tts.exe"))
             } else {
                 None
             }
         })
-        .unwrap_or_else(|| install_dir.join(spec.primary_binary));
+        .ok_or_else(|| format!("Archive is missing {}", spec.primary_binary))?;
+    let executable_path = install_dir.join(
+        executable_path
+            .strip_prefix(&stage)
+            .map_err(|e| e.to_string())?,
+    );
+    if job.token.is_cancelled() {
+        return Err("Download cancelled".into());
+    }
 
     let record = InstalledBackendRecord {
         backend_id: backend_id.to_string(),
@@ -699,16 +830,26 @@ pub async fn install_backend_variant(
         installed_at: Utc::now(),
     };
 
-    {
-        let mut installed = state.installed_backends.lock().map_err(|e| e.to_string())?;
-        installed.insert(variant_key(backend_id, variant_id), record.clone());
-    }
-    state.save_installed_backends()?;
-
-    if let Ok(mut map) = state.active_downloads.lock() {
-        map.remove(&dl_id);
-    }
-
+    let owned = state.clone();
+    let key = variant_key(backend_id, variant_id);
+    let saved = record.clone();
+    tokio::task::spawn_blocking(move || {
+        let _workspace = workspace;
+        crate::persistence::activate(&stage, &install_dir, || {
+            owned.update(
+                &owned.installed_backends,
+                "installed_backends.json",
+                |map| {
+                    map.insert(key, saved);
+                },
+            )?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    state.model_capabilities_cache.lock().unwrap().clear();
+    crate::llama_swap::sync_config(state).await?;
     let _ = app.emit(
         "download-progress",
         DownloadProgressEvent {
@@ -722,7 +863,6 @@ pub async fn install_backend_variant(
         },
     );
 
-    let _ = crate::llama_swap::write_config_yaml(state);
     Ok(record)
 }
 
@@ -732,19 +872,97 @@ pub fn uninstall_backend_variant(
     variant_id: &str,
 ) -> Result<(), String> {
     let key = variant_key(backend_id, variant_id);
-    let record = {
+
+    {
         let mut installed = state.installed_backends.lock().map_err(|e| e.to_string())?;
-        installed.remove(&key)
-    };
-    if let Some(rec) = record {
-        let dir = PathBuf::from(&rec.install_dir);
-        if dir.exists() {
-            fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove backend dir: {}", e))?;
+        if let Some(rec) = installed.get(&key) {
+            let dir = PathBuf::from(&rec.install_dir);
+            let _job = state
+                .active_downloads
+                .reserve(&format!("backend:{backend_id}:{variant_id}"), &dir)?;
+            if dir.file_name() != Some(variant_id.as_ref())
+                || dir.parent().and_then(Path::file_name) != Some(backend_id.as_ref())
+            {
+                return Err("Unexpected backend directory".into());
+            }
+            if dir.try_exists().map_err(|e| e.to_string())? {
+                fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
+            }
+            installed.remove(&key);
+            crate::persistence::save_json(
+                &state.config_dir.join("installed_backends.json"),
+                &*installed,
+            )?;
         }
     }
-    state.save_installed_backends()?;
-    let _ = crate::llama_swap::write_config_yaml(state);
+    state.model_capabilities_cache.lock().unwrap().clear();
+    crate::llama_swap::write_config_yaml(state)?;
     Ok(())
+}
+
+fn cuda_requirement(id: &str) -> Option<i32> {
+    let mut parts = id.strip_prefix("cuda-")?.split('.');
+    Some(
+        parts.next()?.parse::<i32>().ok()? * 1000
+            + parts.next().unwrap_or("0").parse::<i32>().ok()? * 10,
+    )
+}
+fn variant_rank(id: &str, cuda: Option<i32>) -> (u8, i32) {
+    match cuda_requirement(id) {
+        Some(v) if cuda.is_some_and(|driver| driver >= v) => (0, -v),
+        Some(_) => (4, 0),
+        None if id == "vulkan" => (1, 0),
+        None if id == "cpu" => (2, 0),
+        _ => (3, 0),
+    }
+}
+pub fn find_installed_backend_binary_and_variant(
+    state: &AppState,
+    backend_id: &str,
+    preferred_variant: Option<&str>,
+) -> Option<(String, Option<String>)> {
+    let default = state
+        .settings
+        .lock()
+        .ok()?
+        .preferred_variants
+        .get(backend_id)
+        .cloned();
+    let installed = state.installed_backends.lock().ok()?;
+    if let Some(var) = preferred_variant.filter(|v| !v.is_empty()) {
+        return installed
+            .get(&variant_key(backend_id, var))
+            .filter(|r| Path::new(&r.executable_path).is_file())
+            .map(|r| (r.executable_path.clone(), Some(r.variant_id.clone())));
+    }
+    if let Some(rec) = default
+        .and_then(|id| installed.get(&variant_key(backend_id, &id)))
+        .filter(|r| Path::new(&r.executable_path).is_file())
+    {
+        return Some((rec.executable_path.clone(), Some(rec.variant_id.clone())));
+    }
+    let selected = installed
+        .values()
+        .filter(|r| r.backend_id == backend_id && Path::new(&r.executable_path).is_file())
+        .min_by_key(|r| {
+            (
+                variant_rank(&r.variant_id, crate::nvidia::cuda_version()),
+                &r.variant_id,
+            )
+        });
+    if let Some(rec) = selected {
+        return Some((rec.executable_path.clone(), Some(rec.variant_id.clone())));
+    }
+    drop(installed);
+    // Check custom backends
+    if let Ok(custom) = state.custom_backends.lock() {
+        if let Some(c) = custom.iter().find(|c| c.id == backend_id) {
+            if Path::new(&c.executable_path).exists() {
+                return Some((c.executable_path.clone(), None));
+            }
+        }
+    }
+    None
 }
 
 pub fn find_installed_binary_for_backend(
@@ -752,31 +970,182 @@ pub fn find_installed_binary_for_backend(
     backend_id: &str,
     preferred_variant: Option<&str>,
 ) -> Option<String> {
-    let installed = state.installed_backends.lock().ok()?;
-    if let Some(var) = preferred_variant {
-        if let Some(rec) = installed.get(&variant_key(backend_id, var)) {
-            if Path::new(&rec.executable_path).exists() {
-                return Some(rec.executable_path.clone());
-            }
-        }
-    }
-    // Otherwise pick first installed variant matching this backend
-    for rec in installed.values() {
-        if rec.backend_id == backend_id && Path::new(&rec.executable_path).exists() {
-            return Some(rec.executable_path.clone());
-        }
-    }
-    // Check custom backends
-    if let Ok(custom) = state.custom_backends.lock() {
-        if let Some(c) = custom.iter().find(|c| c.id == backend_id) {
-            if Path::new(&c.executable_path).exists() {
-                return Some(c.executable_path.clone());
-            }
-        }
-    }
-    None
+    find_installed_backend_binary_and_variant(state, backend_id, preferred_variant)
+        .map(|(path, _)| path)
 }
 
+pub fn parse_cli_caps_from_help(help: &str) -> BackendCliCaps {
+    let supports_fit = help.contains("--fit ")
+        || help.contains("--fit\n")
+        || help.contains("--fit\r")
+        || help.contains("--fit,")
+        || help.contains("--fit-target");
+    let supports_fa_value = help.contains("flash-attn")
+        && (help.contains("on|off|auto") || help.contains("[on|off|auto]"));
+    let supports_kv_quant = help.contains("--cache-type-k") || help.contains("-ctk");
+    let supports_mmproj = help.contains("--mmproj");
+    BackendCliCaps {
+        tuning: [
+            "--threads",
+            "--threads-batch",
+            "--batch-size",
+            "--ubatch-size",
+            "--fit-target",
+            "--fit-ctx",
+            "--n-cpu-moe",
+            "--n-cpu-ffn",
+            "--moe-cache-fit",
+            "--load-mode",
+            "--device",
+            "--kv-unified",
+            "--cache-type-v",
+            "--flash-attn",
+            "--cache-type-k",
+        ]
+        .iter()
+        .enumerate()
+        .fold(0, |bits, (i, flag)| {
+            bits | ((help
+                .split_whitespace()
+                .any(|t| t.trim_end_matches(',') == *flag) as u32)
+                << i)
+        }),
+        supports_fit,
+        supports_fa_value,
+        supports_kv_quant,
+        supports_mmproj,
+    }
+}
+
+fn run_help_probe(cmd: &mut std::process::Command, timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    // Drain stdout and stderr concurrently while waiting so large `--help`
+    // outputs (e.g. llama-server's ~65 KB) cannot fill the Windows 4 KB pipe
+    // buffer and deadlock the child before it exits.
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout {
+            let _ = out.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err) = stderr {
+            let _ = err.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break true,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+
+    if !exited {
+        return None;
+    }
+
+    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
+    if !err_bytes.is_empty() {
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&err_bytes));
+    }
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(text)
+}
+
+pub fn probe_binary_cli_caps(state: &AppState, executable_path: &str) -> Option<BackendCliCaps> {
+    let meta = match fs::metadata(executable_path) {
+        Ok(m) if m.is_file() => m,
+        _ => return None,
+    };
+    let mtime_secs = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let cache_key = (executable_path.to_string(), meta.len(), mtime_secs);
+
+    if let Ok(cache) = state.cli_caps_cache.lock() {
+        if let Some(&caps) = cache.get(&cache_key) {
+            return Some(caps);
+        }
+    }
+
+    let mut cmd = std::process::Command::new(executable_path);
+    cmd.arg("--help");
+
+    let text = run_help_probe(&mut cmd, std::time::Duration::from_secs(5))?;
+    let caps = parse_cli_caps_from_help(&text);
+
+    if let Ok(mut cache) = state.cli_caps_cache.lock() {
+        cache.insert(cache_key, caps);
+    }
+    Some(caps)
+}
+
+/// Find directories of Tonic-installed CUDA backends matching a CUDA major version
+/// (e.g. `"13"` matches `cuda-13`, `cuda-13.5`, etc.) so companion CUDA DLLs such as
+/// `cublasLt64_13.dll` can be shared with backends like Sherpa-ONNX.
+pub fn find_installed_cuda_runtime_dirs(state: &AppState, cuda_major: &str) -> Vec<PathBuf> {
+    let Ok(installed) = state.installed_backends.lock() else {
+        return Vec::new();
+    };
+    let prefix = format!("cuda-{}", cuda_major);
+    let mut dirs = Vec::new();
+    for rec in installed.values() {
+        let lower_var = rec.variant_id.to_ascii_lowercase();
+        let matches_major = lower_var == prefix
+            || lower_var.starts_with(&format!("{}.", prefix))
+            || lower_var == format!("cuda{}", cuda_major);
+        if !matches_major {
+            continue;
+        }
+        if let Some(parent) = Path::new(&rec.executable_path).parent() {
+            if parent.is_dir() && !dirs.iter().any(|d| d == parent) {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+        let install_dir = PathBuf::from(&rec.install_dir);
+        if install_dir.is_dir() && !dirs.iter().any(|d| d == &install_dir) {
+            dirs.push(install_dir);
+        }
+    }
+    dirs
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn download_file_stream(
     app: &AppHandle,
     client: &reqwest::Client,
@@ -788,19 +1157,23 @@ pub async fn download_file_stream(
     label: &str,
     base_downloaded: u64,
     overall_total: u64,
-    cancel_flag: &Arc<AtomicBool>,
+    token: &CancellationToken,
+    expected: u64,
 ) -> Result<u64, String> {
     let mut req = client.get(url);
     if let Some(token) = bearer_token.filter(|t| !t.trim().is_empty()) {
         req = req.bearer_auth(token.trim());
     }
 
-    let resp = req
-        .send()
-        .await
+    let resp = crate::downloads::wait(token, req.send())
+        .await?
         .map_err(|e| format!("Download request failed: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("HTTP error {} while downloading {}", resp.status(), url));
+        return Err(format!(
+            "HTTP error {} while downloading {}",
+            resp.status(),
+            url
+        ));
     }
 
     let content_len = resp.content_length().unwrap_or(0);
@@ -814,32 +1187,21 @@ pub async fn download_file_stream(
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
 
-    let mut file = fs::File::create(dest).map_err(|e| e.to_string())?;
+    let mut file = tokio::io::BufWriter::with_capacity(
+        256 * 1024,
+        tokio::fs::File::create(dest)
+            .await
+            .map_err(|e| format_fs_io_error("Failed to create download file", dest, &e))?,
+    );
     let mut stream = resp.bytes_stream();
     let mut file_downloaded = 0u64;
     let mut last_emit = std::time::Instant::now();
 
-    while let Some(chunk_res) = stream.next().await {
-        if cancel_flag.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = fs::remove_file(dest);
-            let _ = app.emit(
-                "download-progress",
-                DownloadProgressEvent {
-                    id: dl_id.to_string(),
-                    kind: kind.to_string(),
-                    label: label.to_string(),
-                    downloaded_bytes: base_downloaded + file_downloaded,
-                    total_bytes: total,
-                    status: "cancelled".to_string(),
-                    error: None,
-                },
-            );
-            return Err("Download cancelled".to_string());
-        }
-
+    while let Some(chunk_res) = crate::downloads::wait(token, stream.next()).await? {
         let chunk = chunk_res.map_err(|e| format!("Stream read error: {}", e))?;
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format_fs_io_error("Failed to write download file", dest, &e))?;
         file_downloaded += chunk.len() as u64;
 
         if last_emit.elapsed().as_millis() >= 120 {
@@ -858,7 +1220,10 @@ pub async fn download_file_stream(
             );
         }
     }
-    file.flush().map_err(|e| e.to_string())?;
+    crate::downloads::check_size(file_downloaded, expected)?;
+    file.flush()
+        .await
+        .map_err(|e| format_fs_io_error("Failed to finish download file", dest, &e))?;
 
     let _ = app.emit(
         "download-progress",
@@ -876,74 +1241,218 @@ pub async fn download_file_stream(
     Ok(file_downloaded)
 }
 
-fn extract_archive(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let lower = archive_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-
-    if lower.ends_with(".tar.bz2") || lower.ends_with(".tbz2") {
-        let file =
-            fs::File::open(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
-        let decoder = bzip2::read::BzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
-        archive
-            .unpack(dest_dir)
-            .map_err(|e| format!("Failed to extract .tar.bz2 archive: {}", e))?;
-        return Ok(());
-    }
-
-    if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-        let file =
-            fs::File::open(archive_path).map_err(|e| format!("Failed to open archive: {}", e))?;
-        let decoder = flate2::read::GzDecoder::new(file);
-        let mut archive = tar::Archive::new(decoder);
-        archive
-            .unpack(dest_dir)
-            .map_err(|e| format!("Failed to extract .tar.gz archive: {}", e))?;
-        return Ok(());
-    }
-
-    extract_zip(archive_path, dest_dir)
-}
-
-fn extract_zip(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let file = fs::File::open(zip_path).map_err(|e| format!("Failed to open zip: {}", e))?;
-    let mut archive =
-        zip::ZipArchive::new(file).map_err(|e| format!("Invalid zip archive: {}", e))?;
-
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-        let Some(enclosed) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
-            continue;
-        };
-        let out_path = dest_dir.join(enclosed);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|e| e.to_string())?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut out_file = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
-}
-
 fn find_binary_in_dir(dir: &Path, binary_name: &str) -> Option<PathBuf> {
     let target = binary_name.to_ascii_lowercase();
     for entry in WalkDir::new(dir).max_depth(4).into_iter().flatten() {
-        if entry.file_type().is_file() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                == target
-            {
-                return Some(entry.path().to_path_buf());
-            }
+        if entry.file_type().is_file()
+            && entry.file_name().to_string_lossy().to_ascii_lowercase() == target
+        {
+            return Some(entry.path().to_path_buf());
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::archives::WINDOWS_ERROR_VIRUS_INFECTED;
+    use std::io::Write;
+
+    #[test]
+    fn extracts_tar_gz_and_tar_bz2_with_progress() {
+        let base =
+            std::env::temp_dir().join(format!("tonic-extract-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+
+        let payload = vec![b'A'; 128 * 1024];
+
+        // Build a .tar.gz archive
+        let tgz_path = base.join("sample.tar.gz");
+        {
+            let file = fs::File::create(&tgz_path).unwrap();
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "dir/hello.bin", payload.as_slice())
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        let tgz_out = base.join("out_tgz");
+        fs::create_dir_all(&tgz_out).unwrap();
+        let mut tgz_events = Vec::new();
+        extract_archive_with_progress(
+            &CancellationToken::new(),
+            &tgz_path,
+            &tgz_out,
+            |done, total| {
+                tgz_events.push((done, total));
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(tgz_out.join("dir/hello.bin")).unwrap(), payload);
+        assert!(tgz_events.len() >= 2);
+        assert_eq!(tgz_events.first().unwrap().0, 0);
+        let tgz_size = fs::metadata(&tgz_path).unwrap().len();
+        assert_eq!(*tgz_events.last().unwrap(), (tgz_size, tgz_size));
+
+        // Build a .tar.bz2 archive
+        let tbz_path = base.join("sample.tar.bz2");
+        {
+            let file = fs::File::create(&tbz_path).unwrap();
+            let enc = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, "dir/hello.bin", payload.as_slice())
+                .unwrap();
+            tar.into_inner().unwrap().finish().unwrap();
+        }
+
+        let tbz_out = base.join("out_tbz");
+        fs::create_dir_all(&tbz_out).unwrap();
+        let mut tbz_events = Vec::new();
+        extract_archive_with_progress(
+            &CancellationToken::new(),
+            &tbz_path,
+            &tbz_out,
+            |done, total| {
+                tbz_events.push((done, total));
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(tbz_out.join("dir/hello.bin")).unwrap(), payload);
+        assert!(tbz_events.len() >= 2);
+        assert_eq!(tbz_events.first().unwrap().0, 0);
+        let tbz_size = fs::metadata(&tbz_path).unwrap().len();
+        assert_eq!(*tbz_events.last().unwrap(), (tbz_size, tbz_size));
+
+        // Build a .zip archive
+        let zip_path = base.join("sample.zip");
+        {
+            let file = fs::File::create(&zip_path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("dir/hello.bin", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&payload).unwrap();
+            zip.finish().unwrap();
+        }
+
+        let zip_out = base.join("out_zip");
+        fs::create_dir_all(&zip_out).unwrap();
+        let mut zip_events = Vec::new();
+        extract_archive_with_progress(
+            &CancellationToken::new(),
+            &zip_path,
+            &zip_out,
+            |done, total| {
+                zip_events.push((done, total));
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(zip_out.join("dir/hello.bin")).unwrap(), payload);
+        assert!(zip_events.len() >= 2);
+        assert_eq!(zip_events.first().unwrap().0, 0);
+        assert_eq!(
+            *zip_events.last().unwrap(),
+            (payload.len() as u64, payload.len() as u64)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn whisper_cpu_variant_matches_x64_zip() {
+        let spec = BACKEND_CATALOG
+            .iter()
+            .find(|b| b.id == "whisper.cpp")
+            .expect("whisper.cpp backend spec");
+        let cpu = spec
+            .variants
+            .iter()
+            .find(|v| v.id == "cpu")
+            .expect("whisper.cpp cpu variant");
+        let re = Regex::new(cpu.asset_pattern).expect("valid regex");
+        assert!(re.is_match("whisper-bin-x64.zip"));
+        assert!(!re.is_match("whisper-bin-Win32.zip"));
+        assert!(!re.is_match("whisper-blas-bin-x64.zip"));
+    }
+
+    #[test]
+    fn formats_windows_antivirus_error_with_guidance() {
+        let err = std::io::Error::from_raw_os_error(WINDOWS_ERROR_VIRUS_INFECTED);
+        let msg = format_fs_io_error(
+            "Failed to open zip",
+            Path::new(
+                r"C:\Users\demo\AppData\Local\Tonic\backends\whisper.cpp\cpu\.tmp\whisper-bin-x64.zip",
+            ),
+            &err,
+        );
+        assert!(msg.contains("os error 225"));
+        assert!(msg.contains("Windows Security"));
+        assert!(msg.contains(r"backends\whisper.cpp\cpu"));
+        assert!(!msg.contains(r"\.tmp"));
+    }
+}
+
+#[cfg(test)]
+mod ranking_tests {
+    use super::*;
+    #[test]
+    fn variant_ranking_prefers_compatible_cuda() {
+        assert!(variant_rank("cuda-13.5", Some(13050)) < variant_rank("cuda-12.4", Some(13050)));
+        assert!(variant_rank("cpu", None) < variant_rank("cuda-13", None));
+        assert!(variant_rank("cpu", Some(12040)) < variant_rank("cuda-13", Some(12040)));
+    }
+
+    #[test]
+    fn parses_llama_server_cli_capabilities_from_help() {
+        let modern = "\
+  --fit [on|off]             whether to adjust unset arguments to fit in device memory
+  --fit-target MIB           target margin per device
+  -fa, --flash-attn [on|off|auto]
+  -ctk, --cache-type-k TYPE  KV cache data type for K
+  --mmproj FNAME             path to a multimodal projector file
+";
+        let caps = parse_cli_caps_from_help(modern);
+        assert!(caps.supports_fit);
+        assert!(caps.supports_fa_value);
+        assert!(caps.supports_kv_quant);
+        assert!(caps.supports_mmproj);
+
+        let legacy = "\
+  -fa, --flash-attn          enable Flash Attention
+  -ctk, --cache-type-k TYPE  KV cache data type for K
+  --mmproj FNAME             path to a multimodal projector file
+";
+        let legacy_caps = parse_cli_caps_from_help(legacy);
+        assert!(!legacy_caps.supports_fit);
+        assert!(!legacy_caps.supports_fa_value);
+        assert!(legacy_caps.supports_kv_quant);
+        assert!(legacy_caps.supports_mmproj);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn help_probe_drains_large_output_without_pipe_deadlock() {
+        // Emit >64 KB on stdout (well over Windows' 4 KB anonymous pipe buffer)
+        // followed by a recognizable flag.
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args([
+            "-NoProfile",
+            "-Command",
+            "Write-Output ('x' * 70000); Write-Output '-ctk, --cache-type-k TYPE'",
+        ]);
+        let output = run_help_probe(&mut cmd, std::time::Duration::from_secs(10))
+            .expect("probe should finish without timing out on large stdout");
+        assert!(output.len() > 65_000);
+        let caps = parse_cli_caps_from_help(&output);
+        assert!(caps.supports_kv_quant);
+    }
 }

@@ -1,14 +1,21 @@
-use crate::backends::{download_file_stream, find_installed_binary_for_backend};
+use crate::backends::{download_file_stream, BACKEND_CATALOG};
 use crate::state::{AppState, DownloadProgressEvent, ModelOverride};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::Arc;
+
 use tauri::{AppHandle, Emitter};
 use walkdir::WalkDir;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MmprojCandidate {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -24,12 +31,24 @@ pub struct LocalModel {
     pub source_dir: String,
     pub favorite: bool,
     pub variant_id: Option<String>,
+    pub parallel_slots: Option<u32>,
     pub ctx_size: Option<u32>,
     pub gpu_layers: Option<i32>,
+    pub gpu_fit_mode: String,
+    pub kv_cache_preset: Option<String>,
+    pub mmproj_path: Option<String>,
+    pub detected_mmproj_path: Option<String>,
+    pub detected_mmproj_size_bytes: u64,
+    pub available_mmproj_files: Vec<MmprojCandidate>,
+    pub gguf_meta: Option<crate::capabilities::GgufMemoryMeta>,
     pub extra_args: String,
     pub ttl_secs: Option<u32>,
     pub custom_cmd: Option<String>,
+    pub concurrency: String,
+    pub preload_on_start: bool,
     pub has_installed_backend: bool,
+    pub routable: bool,
+    pub backend_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +63,8 @@ pub struct HfModelSummary {
     pub last_modified: Option<String>,
     pub inferred_backend: String,
     pub inferred_task: String,
+    #[serde(default)]
+    pub gated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +74,8 @@ pub struct HfFileEntry {
     pub size: u64,
     pub quantization: Option<String>,
     pub recommended: bool,
+    /// "model" | "mmproj" | "auxiliary"
+    pub file_role: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +89,11 @@ pub struct HfModelDetail {
     pub tags: Vec<String>,
     pub inferred_backend: String,
     pub inferred_task: String,
+    #[serde(default)]
+    pub gated: bool,
+    #[serde(default)]
+    pub access_blocked: bool,
+    pub gguf_meta: Option<crate::capabilities::GgufMemoryMeta>,
     pub files: Vec<HfFileEntry>,
 }
 
@@ -78,309 +106,106 @@ pub struct DetectedModelDir {
     pub already_added: bool,
 }
 
-pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
-    let settings = match state.settings.lock() {
-        Ok(s) => s.clone(),
-        Err(_) => return Vec::new(),
-    };
-    let overrides = state
-        .model_overrides
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-
-    let mut dirs_to_scan = Vec::new();
-    if !settings.models_dir.trim().is_empty() {
-        dirs_to_scan.push(PathBuf::from(&settings.models_dir));
-    }
-    for extra in &settings.extra_model_dirs {
-        if !extra.trim().is_empty() {
-            dirs_to_scan.push(PathBuf::from(extra));
-        }
-    }
-
-    let mut seen_ids = HashSet::new();
-    let mut results = Vec::new();
-    let mut onnx_dirs_seen = HashSet::new();
-
-    for root in dirs_to_scan {
-        if !root.exists() {
-            continue;
-        }
-        let root_str = root.to_string_lossy().to_string();
-
-        for entry in WalkDir::new(&root)
-            .follow_links(false)
-            .max_depth(6)
-            .into_iter()
-            .flatten()
-        {
-            let path = entry.path();
-            if entry.file_type().is_file() {
-                let fname = entry.file_name().to_string_lossy().to_string();
-                let lower = fname.to_ascii_lowercase();
-
-                // Skip temporary partial downloads
-                if lower.ends_with(".part") || lower.ends_with(".tmp") {
-                    continue;
-                }
-
-                // 1. GGUF files -> llama.cpp or stable-diffusion.cpp
-                if lower.ends_with(".gguf") {
-                    // Skip vision mmproj helper files as standalone chat models
-                    if lower.contains("mmproj") {
-                        continue;
-                    }
-                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| fname.clone());
-                    let id = sanitize_model_id(&stem);
-                    if !seen_ids.insert(id.clone()) {
-                        continue;
-                    }
-
-                    let (default_backend, default_task) = infer_gguf_backend_and_task(&lower);
-                    let ov = overrides.get(&id);
-                    let backend_id = ov
-                        .and_then(|o| o.backend_id.clone())
-                        .unwrap_or_else(|| default_backend.to_string());
-                    let task = ov
-                        .and_then(|o| o.task.clone())
-                        .unwrap_or_else(|| default_task.to_string());
-                    let variant_id = ov.and_then(|o| o.variant_id.clone());
-                    let has_installed_backend = find_installed_binary_for_backend(
-                        state,
-                        &backend_id,
-                        variant_id.as_deref(),
-                    )
-                    .is_some();
-
-                    results.push(LocalModel {
-                        id: id.clone(),
-                        name: stem,
-                        file_path: path.to_string_lossy().to_string(),
-                        size_bytes,
-                        backend_id,
-                        task,
-                        quantization: extract_quantization(&fname),
-                        format: "GGUF".to_string(),
-                        source_dir: root_str.clone(),
-                        favorite: ov.map(|o| o.favorite).unwrap_or(false),
-                        variant_id,
-                        ctx_size: ov.and_then(|o| o.ctx_size),
-                        gpu_layers: ov.and_then(|o| o.gpu_layers),
-                        extra_args: ov.map(|o| o.extra_args.clone()).unwrap_or_default(),
-                        ttl_secs: ov.and_then(|o| o.ttl_secs),
-                        custom_cmd: ov.and_then(|o| o.custom_cmd.clone()),
-                        has_installed_backend,
-                    });
-                }
-                // 2. Whisper GGML .bin files
-                else if lower.ends_with(".bin")
-                    && (lower.contains("ggml") || lower.contains("whisper"))
-                {
-                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    if size_bytes < 10_000_000 {
-                        // Skip tiny tokenizer/vocab .bin files
-                        continue;
-                    }
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| fname.clone());
-                    let id = sanitize_model_id(&stem);
-                    if !seen_ids.insert(id.clone()) {
-                        continue;
-                    }
-                    let ov = overrides.get(&id);
-                    let backend_id = ov
-                        .and_then(|o| o.backend_id.clone())
-                        .unwrap_or_else(|| "whisper.cpp".to_string());
-                    let variant_id = ov.and_then(|o| o.variant_id.clone());
-                    let has_installed_backend = find_installed_binary_for_backend(
-                        state,
-                        &backend_id,
-                        variant_id.as_deref(),
-                    )
-                    .is_some();
-
-                    results.push(LocalModel {
-                        id,
-                        name: stem,
-                        file_path: path.to_string_lossy().to_string(),
-                        size_bytes,
-                        backend_id,
-                        task: ov
-                            .and_then(|o| o.task.clone())
-                            .unwrap_or_else(|| "audio".to_string()),
-                        quantization: extract_quantization(&fname),
-                        format: "GGML".to_string(),
-                        source_dir: root_str.clone(),
-                        favorite: ov.map(|o| o.favorite).unwrap_or(false),
-                        variant_id,
-                        ctx_size: ov.and_then(|o| o.ctx_size),
-                        gpu_layers: ov.and_then(|o| o.gpu_layers),
-                        extra_args: ov.map(|o| o.extra_args.clone()).unwrap_or_default(),
-                        ttl_secs: ov.and_then(|o| o.ttl_secs),
-                        custom_cmd: ov.and_then(|o| o.custom_cmd.clone()),
-                        has_installed_backend,
-                    });
-                }
-                // 3. Piper ONNX voice files (paired .onnx + .onnx.json)
-                else if lower.ends_with(".onnx")
-                    && PathBuf::from(format!("{}.json", path.to_string_lossy())).exists()
-                {
-                    let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    let stem = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| fname.clone());
-                    let id = sanitize_model_id(&stem);
-                    if !seen_ids.insert(id.clone()) {
-                        continue;
-                    }
-                    let ov = overrides.get(&id);
-                    let backend_id = ov
-                        .and_then(|o| o.backend_id.clone())
-                        .unwrap_or_else(|| "piper".to_string());
-                    let variant_id = ov.and_then(|o| o.variant_id.clone());
-                    let has_installed_backend = find_installed_binary_for_backend(
-                        state,
-                        &backend_id,
-                        variant_id.as_deref(),
-                    )
-                    .is_some();
-
-                    results.push(LocalModel {
-                        id,
-                        name: stem,
-                        file_path: path.to_string_lossy().to_string(),
-                        size_bytes,
-                        backend_id,
-                        task: ov
-                            .and_then(|o| o.task.clone())
-                            .unwrap_or_else(|| "audio".to_string()),
-                        quantization: None,
-                        format: "ONNX (Piper)".to_string(),
-                        source_dir: root_str.clone(),
-                        favorite: ov.map(|o| o.favorite).unwrap_or(false),
-                        variant_id,
-                        ctx_size: ov.and_then(|o| o.ctx_size),
-                        gpu_layers: ov.and_then(|o| o.gpu_layers),
-                        extra_args: ov.map(|o| o.extra_args.clone()).unwrap_or_default(),
-                        ttl_secs: ov.and_then(|o| o.ttl_secs),
-                        custom_cmd: ov.and_then(|o| o.custom_cmd.clone()),
-                        has_installed_backend,
-                    });
-                }
-                // 4. ONNX model folder (Sherpa-ONNX via tokens.txt, or ONNX Runtime GenAI)
-                else if lower == "genai_config.json" || lower.ends_with(".onnx") {
-                    let Some(parent) = path.parent() else {
-                        continue;
-                    };
-                    let parent_str = parent.to_string_lossy().to_string();
-                    if !onnx_dirs_seen.insert(parent_str.clone()) {
-                        continue;
-                    }
-                    let dir_name = parent
-                        .file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "onnx-model".to_string());
-                    let id = sanitize_model_id(&dir_name);
-                    if !seen_ids.insert(id.clone()) {
-                        continue;
-                    }
-                    let size_bytes = dir_size(parent);
-                    let is_sherpa = parent.join("tokens.txt").exists();
-                    let default_backend = if is_sherpa {
-                        "sherpa-onnx"
-                    } else {
-                        "onnxruntime-genai"
-                    };
-                    let ov = overrides.get(&id);
-                    let backend_id = ov
-                        .and_then(|o| o.backend_id.clone())
-                        .unwrap_or_else(|| default_backend.to_string());
-                    let variant_id = ov.and_then(|o| o.variant_id.clone());
-                    let has_installed_backend = find_installed_binary_for_backend(
-                        state,
-                        &backend_id,
-                        variant_id.as_deref(),
-                    )
-                    .is_some();
-
-                    let dir_lower = dir_name.to_ascii_lowercase();
-                    let default_task = if is_sherpa
-                        || dir_lower.contains("whisper")
-                        || dir_lower.contains("moonshine")
-                        || dir_lower.contains("parakeet")
-                        || dir_lower.contains("kokoro")
-                    {
-                        "audio"
-                    } else {
-                        "chat"
-                    };
-
-                    results.push(LocalModel {
-                        id,
-                        name: dir_name,
-                        file_path: parent_str,
-                        size_bytes,
-                        backend_id,
-                        task: ov
-                            .and_then(|o| o.task.clone())
-                            .unwrap_or_else(|| default_task.to_string()),
-                        quantization: None,
-                        format: if is_sherpa {
-                            "ONNX (Sherpa)".to_string()
-                        } else {
-                            "ONNX".to_string()
-                        },
-                        source_dir: root_str.clone(),
-                        favorite: ov.map(|o| o.favorite).unwrap_or(false),
-                        variant_id,
-                        ctx_size: ov.and_then(|o| o.ctx_size),
-                        gpu_layers: ov.and_then(|o| o.gpu_layers),
-                        extra_args: ov.map(|o| o.extra_args.clone()).unwrap_or_default(),
-                        ttl_secs: ov.and_then(|o| o.ttl_secs),
-                        custom_cmd: ov.and_then(|o| o.custom_cmd.clone()),
-                        has_installed_backend,
-                    });
-                }
-            }
-        }
-    }
-
-    results.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
-    results
-}
-
+pub use crate::inventory::{invalidate, scan_local_models, Inventory};
 pub fn save_model_override(state: &AppState, ov: ModelOverride) -> Result<(), String> {
-    {
-        let mut map = state.model_overrides.lock().map_err(|e| e.to_string())?;
-        map.insert(ov.id.clone(), ov);
+    if ov.parallel_slots == Some(0) {
+        return Err("Parallel slots must be positive".into());
     }
-    state.save_model_overrides()?;
-    let _ = crate::llama_swap::write_config_yaml(state);
+    let id = ov.id.clone();
+    state.update(&state.model_overrides, "models.json", |map| {
+        map.insert(ov.id.clone(), ov);
+    })?;
+    if let Ok(mut cache) = state.model_capabilities_cache.lock() {
+        cache.remove(&id);
+    }
+    crate::llama_swap::write_config_yaml(state)?;
     Ok(())
 }
 
-pub fn delete_local_model(state: &AppState, model_id: &str, file_path: &str) -> Result<(), String> {
-    let path = PathBuf::from(file_path);
-    if path.exists() {
-        if path.is_dir() {
-            fs::remove_dir_all(&path).map_err(|e| format!("Failed to delete folder: {}", e))?;
-        } else {
-            fs::remove_file(&path).map_err(|e| format!("Failed to delete file: {}", e))?;
+fn deletion_target(model: &LocalModel, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let path = Path::new(&model.file_path);
+    let real = path.canonicalize().map_err(|e| e.to_string())?;
+    let root = Path::new(&model.source_dir)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if !real.starts_with(&root)
+        || real == root
+        || roots
+            .iter()
+            .filter_map(|r| r.canonicalize().ok())
+            .any(|r| r.starts_with(&real))
+        || path.is_symlink()
+    {
+        return Err("Refusing to delete a library root or linked model".into());
+    }
+    if model.format == "ONNX (Sherpa)" {
+        if path.join(".tonic-managed").is_file() {
+            verify_bundle(path)?;
+            return Ok(path.to_owned());
         }
+        for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !entry.file_type().map_err(|e| e.to_string())?.is_file()
+                || !(name == ".tonic-managed" || name == "tokens.txt" || name.ends_with(".onnx"))
+            {
+                return Err(format!(
+                    "Folder contains other files ({name}). Manage it in Explorer instead."
+                ));
+            }
+        }
+    } else if !real.is_file() {
+        return Err("Expected a model file".into());
     }
-    if let Ok(mut map) = state.model_overrides.lock() {
+    Ok(path.to_owned())
+}
+pub fn delete_local_model(state: &AppState, model_id: &str, file_path: &str) -> Result<(), String> {
+    invalidate(state);
+    let model = scan_local_models(state)
+        .into_iter()
+        .find(|m| m.id == model_id && m.file_path == file_path)
+        .ok_or("Model changed. Refresh the library before deleting.")?;
+    let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
+    let roots = std::iter::once(settings.models_dir)
+        .chain(settings.extra_model_dirs)
+        .filter(|r| !r.trim().is_empty())
+        .map(PathBuf::from)
+        .collect::<Vec<_>>();
+    let path = deletion_target(&model, &roots)?;
+    let parts = if model.format == "GGUF" {
+        crate::inventory::model_parts(
+            &path,
+            &path
+                .file_name()
+                .ok_or("Missing model filename")?
+                .to_string_lossy(),
+        )
+        .ok_or("Invalid split model")?
+    } else {
+        vec![path.clone()]
+    };
+    let mut reservations = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let real = part.canonicalize().map_err(|e| e.to_string())?;
+        if part.is_symlink()
+            || real.parent() != path.canonicalize().map_err(|e| e.to_string())?.parent()
+            || (parts.len() > 1 && !real.is_file())
+        {
+            return Err("Model part changed. Refresh the library before deleting.".into());
+        }
+        reservations.push(
+            state
+                .active_downloads
+                .reserve(&format!("delete:{model_id}:{index}"), &real)?,
+        );
+    }
+    trash::delete_all(&parts)
+        .map_err(|e| format!("Cannot move {} to the Recycle Bin: {e}", path.display()))?;
+    invalidate(state);
+    state.update(&state.model_overrides, "models.json", |map| {
         map.remove(model_id);
-    }
-    let _ = state.save_model_overrides();
-    let _ = crate::llama_swap::write_config_yaml(state);
+    })?;
+    crate::llama_swap::write_config_yaml(state)?;
     Ok(())
 }
 
@@ -399,10 +224,12 @@ pub fn detect_existing_model_dirs(state: &AppState) -> Vec<DetectedModelDir> {
     let local_app = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
 
     let candidates = vec![
-        ("Hugging Face Cache", home.join(".cache").join("huggingface").join("hub")),
+        (
+            "Hugging Face Cache",
+            home.join(".cache").join("huggingface").join("hub"),
+        ),
         ("LM Studio Models", home.join(".lmstudio").join("models")),
         ("Lemonade Models", local_app.join("lemonade_server")),
-        ("Ollama Models", home.join(".ollama").join("models")),
     ];
 
     candidates
@@ -427,10 +254,25 @@ struct HfApiModel {
     downloads: Option<u64>,
     likes: Option<u64>,
     pipeline_tag: Option<String>,
+    library_name: Option<String>,
     tags: Option<Vec<String>>,
     #[serde(rename = "lastModified")]
     last_modified: Option<String>,
+    gated: Option<serde_json::Value>,
     siblings: Option<Vec<HfSibling>>,
+    gguf: Option<serde_json::Value>,
+    config: Option<serde_json::Value>,
+}
+
+fn parse_hf_gated(value: Option<&serde_json::Value>) -> bool {
+    match value {
+        Some(serde_json::Value::Bool(b)) => *b,
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("false")
+        }
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -445,24 +287,28 @@ pub async fn search_huggingface(
     format_filter: &str, // "gguf" | "onnx" | "whisper" | "all"
     sort: &str,          // "downloads" | "likes" | "lastModified"
     limit: u32,
+    task_filter: Option<&str>, // "all" | "chat" | "vision" | "audio" | "image" | "embed"
 ) -> Result<Vec<HfModelSummary>, String> {
-    let mut url = format!(
-        "https://huggingface.co/api/models?limit={}&sort={}&direction=-1",
-        limit.min(50),
+    let effective_sort = if format_filter == "whisper" && sort == "downloads" {
+        "likes"
+    } else {
         sort
+    };
+    let mut url = format!(
+        "https://huggingface.co/api/models?limit={}&sort={}&direction=-1&expand[]=author&expand[]=downloads&expand[]=likes&expand[]=pipeline_tag&expand[]=library_name&expand[]=tags&expand[]=lastModified&expand[]=gated",
+        limit.min(100),
+        effective_sort
     );
-    if !query.trim().is_empty() {
-        url.push_str(&format!("&search={}", urlencoding(query.trim())));
+    if let Some(search_term) = build_hf_search_query(query, format_filter) {
+        url.push_str(&format!("&search={}", urlencoding(&search_term)));
     }
     match format_filter {
         "gguf" => url.push_str("&filter=gguf"),
         "onnx" => url.push_str("&filter=onnx"),
-        "whisper" => {
-            if query.trim().is_empty() {
-                url.push_str("&search=whisper%20ggml");
-            }
-        }
         _ => {}
+    }
+    if let Some(pipeline_tag) = hf_pipeline_tag_for_task(task_filter, format_filter) {
+        url.push_str(&format!("&pipeline_tag={}", pipeline_tag));
     }
 
     let token = state
@@ -482,19 +328,35 @@ pub async fn search_huggingface(
         .await
         .map_err(|e| format!("Hugging Face search failed: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("Hugging Face API returned {}", resp.status()));
+        let code = resp.status();
+        return Err(match code.as_u16() {
+            401 | 403 => format!(
+                "Hugging Face authentication failed ({}). Check your HF token in Settings.",
+                code
+            ),
+            429 => "Hugging Face API rate limit reached (429). Wait a moment or add an HF token in Settings.".to_string(),
+            _ => format!("Hugging Face API returned {}", code),
+        });
     }
 
     let items: Vec<HfApiModel> = resp.json().await.map_err(|e| e.to_string())?;
-    let summaries = items
+    let mut summaries: Vec<HfModelSummary> = items
         .into_iter()
         .map(|m| {
             let tags = m.tags.unwrap_or_default();
-            let (inferred_backend, inferred_task) =
-                infer_hf_backend_and_task(&m.id, m.pipeline_tag.as_deref(), &tags);
-            let author = m.author.unwrap_or_else(|| {
-                m.id.split('/').next().unwrap_or("community").to_string()
-            });
+            let arch = extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref());
+            let (inferred_backend, inferred_task) = infer_hf_backend_and_task_with_meta(
+                &m.id,
+                m.pipeline_tag.as_deref(),
+                m.library_name.as_deref(),
+                &tags,
+                arch,
+                None,
+            );
+            let author = m
+                .author
+                .unwrap_or_else(|| m.id.split('/').next().unwrap_or("community").to_string());
+            let gated = parse_hf_gated(m.gated.as_ref());
             HfModelSummary {
                 id: m.id,
                 author,
@@ -505,9 +367,70 @@ pub async fn search_huggingface(
                 last_modified: m.last_modified,
                 inferred_backend,
                 inferred_task,
+                gated,
+            }
+        })
+        .filter(|s| {
+            if format_filter == "whisper" {
+                s.inferred_backend == "whisper.cpp"
+            } else {
+                true
             }
         })
         .collect();
+
+    if format_filter == "whisper"
+        && should_include_official_whisper_repo(query)
+        && !summaries
+            .iter()
+            .any(|s| s.id.eq_ignore_ascii_case("ggerganov/whisper.cpp"))
+    {
+        let mut official_req = state
+            .http_client
+            .get("https://huggingface.co/api/models/ggerganov/whisper.cpp");
+        if !token.trim().is_empty() {
+            official_req = official_req.bearer_auth(token.trim());
+        }
+        if let Ok(official_resp) = official_req.send().await {
+            if official_resp.status().is_success() {
+                if let Ok(m) = official_resp.json::<HfApiModel>().await {
+                    let tags = m.tags.unwrap_or_default();
+                    let arch = extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref());
+                    let sibling_names: Option<Vec<&str>> = m
+                        .siblings
+                        .as_ref()
+                        .map(|s| s.iter().map(|f| f.rfilename.as_str()).collect());
+                    let (inferred_backend, inferred_task) = infer_hf_backend_and_task_with_meta(
+                        &m.id,
+                        m.pipeline_tag.as_deref(),
+                        m.library_name.as_deref(),
+                        &tags,
+                        arch,
+                        sibling_names.as_deref(),
+                    );
+                    let author = m.author.unwrap_or_else(|| {
+                        m.id.split('/').next().unwrap_or("ggerganov").to_string()
+                    });
+                    let gated = parse_hf_gated(m.gated.as_ref());
+                    summaries.insert(
+                        0,
+                        HfModelSummary {
+                            id: m.id,
+                            author,
+                            downloads: m.downloads.unwrap_or(0),
+                            likes: m.likes.unwrap_or(0),
+                            pipeline_tag: m.pipeline_tag,
+                            tags: tags.into_iter().take(12).collect(),
+                            last_modified: m.last_modified,
+                            inferred_backend,
+                            inferred_task,
+                            gated,
+                        },
+                    );
+                }
+            }
+        }
+    }
 
     Ok(summaries)
 }
@@ -531,13 +454,33 @@ pub async fn get_hf_model_detail(state: &AppState, repo_id: &str) -> Result<HfMo
         .await
         .map_err(|e| format!("Failed to fetch model details: {}", e))?;
     if !resp.status().is_success() {
-        return Err(format!("Hugging Face API returned {}", resp.status()));
+        let code = resp.status();
+        return Err(match code.as_u16() {
+            401 | 403 => format!(
+                "Access denied ({}). This repository may be gated or private — accept its license on Hugging Face and add an HF token in Settings.",
+                code
+            ),
+            404 => format!("Repository '{}' was not found on Hugging Face (404).", repo_id),
+            429 => "Hugging Face API rate limit reached (429). Wait a moment or add an HF token in Settings.".to_string(),
+            _ => format!("Hugging Face API returned {}", code),
+        });
     }
 
     let m: HfApiModel = resp.json().await.map_err(|e| e.to_string())?;
     let tags = m.tags.unwrap_or_default();
-    let (inferred_backend, inferred_task) =
-        infer_hf_backend_and_task(&m.id, m.pipeline_tag.as_deref(), &tags);
+    let arch = extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref());
+    let sibling_names: Option<Vec<&str>> = m
+        .siblings
+        .as_ref()
+        .map(|s| s.iter().map(|f| f.rfilename.as_str()).collect());
+    let (inferred_backend, inferred_task) = infer_hf_backend_and_task_with_meta(
+        &m.id,
+        m.pipeline_tag.as_deref(),
+        m.library_name.as_deref(),
+        &tags,
+        arch,
+        sibling_names.as_deref(),
+    );
     let author = m
         .author
         .unwrap_or_else(|| m.id.split('/').next().unwrap_or("community").to_string());
@@ -546,32 +489,48 @@ pub async fn get_hf_model_detail(state: &AppState, repo_id: &str) -> Result<HfMo
         .siblings
         .unwrap_or_default()
         .into_iter()
-        .filter(|s| {
-            let lower = s.rfilename.to_ascii_lowercase();
-            lower.ends_with(".gguf")
-                || lower.ends_with(".onnx")
-                || (lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper")))
-        })
+        .filter(|s| is_downloadable_hf_file(&s.rfilename, &inferred_backend))
         .map(|s| {
+            let file_role = classify_hf_file_role(&s.rfilename).to_string();
             let quant = extract_quantization(&s.rfilename);
-            let recommended = quant
-                .as_deref()
-                .map(|q| q.eq_ignore_ascii_case("Q4_K_M") || q.eq_ignore_ascii_case("Q5_K_M"))
-                .unwrap_or(false);
+            let recommended = file_role == "model"
+                && quant
+                    .as_deref()
+                    .map(|q| q.eq_ignore_ascii_case("Q4_K_M") || q.eq_ignore_ascii_case("Q5_K_M"))
+                    .unwrap_or(false);
             HfFileEntry {
                 rfilename: s.rfilename,
                 size: s.size.unwrap_or(0),
                 quantization: quant,
                 recommended,
+                file_role,
             }
         })
         .collect();
 
     files.sort_by(|a, b| {
-        b.recommended
-            .cmp(&a.recommended)
+        let role_rank = |r: &str| match r {
+            "model" => 0u8,
+            "mmproj" => 1u8,
+            _ => 2u8,
+        };
+        role_rank(&a.file_role)
+            .cmp(&role_rank(&b.file_role))
+            .then_with(|| b.recommended.cmp(&a.recommended))
             .then_with(|| a.size.cmp(&b.size))
     });
+
+    let gated = parse_hf_gated(m.gated.as_ref());
+    let probe = probe_hf_gguf_meta(
+        &state.http_client,
+        &m.id,
+        &token,
+        gated,
+        &files,
+        m.gguf.as_ref(),
+        m.config.as_ref(),
+    )
+    .await;
 
     Ok(HfModelDetail {
         id: m.id,
@@ -582,8 +541,171 @@ pub async fn get_hf_model_detail(state: &AppState, repo_id: &str) -> Result<HfMo
         tags: tags.into_iter().take(16).collect(),
         inferred_backend,
         inferred_task,
+        gated,
+        access_blocked: probe.access_blocked,
+        gguf_meta: probe.meta,
         files,
     })
+}
+
+fn classify_hf_file_role(rfilename: &str) -> &'static str {
+    let path_lower = rfilename.replace('\\', "/").to_ascii_lowercase();
+    let leaf = path_lower.rsplit('/').next().unwrap_or(&path_lower);
+    let in_aux_dir = path_lower.starts_with("mtp/")
+        || path_lower.contains("/mtp/")
+        || path_lower.starts_with("draft/")
+        || path_lower.contains("/draft/");
+    if leaf.contains("mmproj") || leaf.contains("projector") {
+        "mmproj"
+    } else if in_aux_dir
+        || leaf.contains("imatrix")
+        || leaf.contains("-lora")
+        || leaf.contains("_lora")
+        || leaf.starts_with("lora")
+        || leaf.contains("adapter")
+        || leaf.contains("dflash")
+        || leaf.contains("-mtp")
+        || leaf.contains("_mtp")
+        || leaf.starts_with("mtp")
+        || leaf.contains("eagle")
+        || leaf.contains("medusa")
+        || leaf.contains("draft")
+    {
+        "auxiliary"
+    } else {
+        "model"
+    }
+}
+
+fn is_secondary_gguf_shard(rfilename: &str) -> bool {
+    let lower = rfilename.to_ascii_lowercase();
+    if let Some(pos) = lower.rfind("-of-") {
+        let prefix = &lower[..pos];
+        if let Some(dash) = prefix.rfind('-') {
+            let shard_str = &prefix[dash + 1..];
+            if shard_str.len() == 5 && shard_str.chars().all(|c| c.is_ascii_digit()) {
+                return shard_str != "00001";
+            }
+        }
+    }
+    false
+}
+
+struct HfGgufProbeResult {
+    meta: Option<crate::capabilities::GgufMemoryMeta>,
+    access_blocked: bool,
+}
+
+async fn probe_hf_gguf_meta(
+    client: &reqwest::Client,
+    repo_id: &str,
+    hf_token: &str,
+    gated: bool,
+    files: &[HfFileEntry],
+    hf_gguf_json: Option<&serde_json::Value>,
+    hf_config_json: Option<&serde_json::Value>,
+) -> HfGgufProbeResult {
+    // Pick a representative runnable GGUF file (prefer recommended, unsplit/first shard, larger size).
+    let sample_file = files
+        .iter()
+        .filter(|f| {
+            f.file_role == "model"
+                && f.rfilename.to_ascii_lowercase().ends_with(".gguf")
+                && !is_secondary_gguf_shard(&f.rfilename)
+        })
+        .min_by_key(|f| (!f.recommended, std::cmp::Reverse(f.size)));
+
+    let mut access_blocked = false;
+    let mut parsed = if let Some(file) = sample_file {
+        let url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            repo_id, file.rfilename
+        );
+        let mut req = client
+            .get(&url)
+            .header(reqwest::header::RANGE, "bytes=0-524287")
+            .timeout(std::time::Duration::from_secs(4));
+        if !hf_token.trim().is_empty() {
+            req = req.bearer_auth(hf_token.trim());
+        }
+        match req.send().await {
+            Ok(mut resp) if resp.status().is_success() => {
+                // Some hosts ignore Range. Never buffer an entire weight file for a preview.
+                let mut header = Vec::new();
+                while header.len() < 524288 {
+                    let Ok(Some(chunk)) = resp.chunk().await else {
+                        break;
+                    };
+                    header.extend_from_slice(&chunk[..chunk.len().min(524288 - header.len())]);
+                }
+                crate::capabilities::read_gguf_memory_meta_from_bytes(&header)
+            }
+            Ok(resp) if matches!(resp.status().as_u16(), 401 | 403) => {
+                access_blocked = true;
+                None
+            }
+            _ => {
+                if gated && hf_token.trim().is_empty() {
+                    access_blocked = true;
+                }
+                None
+            }
+        }
+    } else {
+        if gated && hf_token.trim().is_empty() {
+            access_blocked = true;
+        }
+        None
+    };
+
+    if access_blocked {
+        return HfGgufProbeResult {
+            meta: None,
+            access_blocked: true,
+        };
+    }
+
+    // Merge fallback metadata from Hugging Face API `gguf` / `config` fields if Range probe missed anything.
+    let api_arch = extract_hf_architecture(hf_gguf_json, hf_config_json).map(str::to_string);
+    let api_total = hf_gguf_json
+        .and_then(|v| v.get("total"))
+        .and_then(|v| v.as_u64());
+    let api_ctx = hf_gguf_json
+        .and_then(|v| v.get("context_length"))
+        .and_then(|v| v.as_u64());
+
+    if let Some(ref mut meta) = parsed {
+        if meta.architecture.is_none() {
+            meta.architecture = api_arch;
+        }
+        if meta.total_params.is_none() {
+            meta.total_params = api_total;
+        }
+        if meta.context_length.is_none() {
+            meta.context_length = api_ctx;
+        }
+        return HfGgufProbeResult {
+            meta: Some(meta.clone()),
+            access_blocked: false,
+        };
+    }
+
+    if api_arch.is_some() || api_total.is_some() || api_ctx.is_some() {
+        return HfGgufProbeResult {
+            meta: Some(crate::capabilities::GgufMemoryMeta {
+                architecture: api_arch,
+                context_length: api_ctx,
+                total_params: api_total,
+                ..Default::default()
+            }),
+            access_blocked: false,
+        };
+    }
+
+    HfGgufProbeResult {
+        meta: None,
+        access_blocked: false,
+    }
 }
 
 pub async fn download_hf_file(
@@ -598,24 +720,45 @@ pub async fn download_hf_file(
         (s.models_dir.clone(), s.hf_token.clone())
     };
 
-    let safe_repo = repo_id.replace('/', "__");
-    let dest_dir = PathBuf::from(&models_dir).join(&safe_repo);
-    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
-
-    let leaf_name = Path::new(filename)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| filename.to_string());
-    let dest_path = dest_dir.join(&leaf_name);
-    let temp_path = dest_dir.join(format!("{}.part", leaf_name));
-
-    let dl_id = format!("model:{}/{}", repo_id, filename);
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = state.active_downloads.lock() {
-        map.insert(dl_id.clone(), cancel_flag.clone());
+    let valid = |p: &str| {
+        !p.is_empty()
+            && !p.ends_with(['.', ' '])
+            && !p.contains(['\\', ':'])
+            && p != "."
+            && p != ".."
+            && !p.to_ascii_lowercase().starts_with(".tonic-")
+    };
+    if models_dir.trim().is_empty()
+        || !repo_id.split('/').all(valid)
+        || !filename.split('/').all(valid)
+    {
+        return Err("Invalid model path".into());
     }
-
-    let url = format!("https://huggingface.co/{}/resolve/main/{}", repo_id, filename);
+    let root = PathBuf::from(models_dir);
+    let dest_path = root.join(repo_id.replace('/', "__")).join(filename);
+    let dest_dir = dest_path.parent().ok_or("Missing destination")?.to_owned();
+    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+    let real = dest_dir.canonicalize().map_err(|e| e.to_string())?;
+    if !real.starts_with(root.canonicalize().map_err(|e| e.to_string())?) {
+        return Err("Invalid model directory".into());
+    }
+    let leaf_name = filename.rsplit('/').next().unwrap().to_string();
+    let target = match strip_archive_ext(&leaf_name) {
+        Some(stem) if valid(&stem) => real.join(stem),
+        Some(_) => return Err("Invalid archive name".into()),
+        None => real.join(&leaf_name),
+    };
+    let dl_id = format!("model:{repo_id}/{filename}");
+    let job = state.active_downloads.reserve(&dl_id, &target)?;
+    let workspace = tempfile::Builder::new()
+        .prefix(".tonic-")
+        .tempdir_in(&dest_dir)
+        .map_err(|e| e.to_string())?;
+    let temp_path = workspace.path().join(&leaf_name);
+    let url = format!(
+        "https://huggingface.co/{}/resolve/main/{}",
+        repo_id, filename
+    );
     let label = format!("{} ({})", leaf_name, repo_id);
 
     let res = download_file_stream(
@@ -629,18 +772,70 @@ pub async fn download_hf_file(
         &label,
         0,
         expected_size,
-        &cancel_flag,
+        &job.token,
+        expected_size,
     )
     .await;
 
-    if let Ok(mut map) = state.active_downloads.lock() {
-        map.remove(&dl_id);
-    }
-
     match res {
         Ok(bytes) => {
-            fs::rename(&temp_path, &dest_path)
-                .map_err(|e| format!("Failed to finalize model file: {}", e))?;
+            if job.token.is_cancelled() {
+                return Err("Download cancelled".into());
+            }
+            let final_path = if let Some(archive_stem) = strip_archive_ext(&leaf_name) {
+                let archive_size = bytes;
+                let _ = app.emit(
+                    "download-progress",
+                    DownloadProgressEvent {
+                        id: dl_id.clone(),
+                        kind: "model".to_string(),
+                        label: label.clone(),
+                        downloaded_bytes: 0,
+                        total_bytes: archive_size,
+                        status: "extracting".to_string(),
+                        error: None,
+                    },
+                );
+
+                let archive_path = temp_path.clone();
+                let token = job.token.clone();
+                let extract_parent = dest_dir.clone();
+                let extract_app = app.clone();
+                let extract_dl_id = dl_id.clone();
+                let extract_label = label.clone();
+                let extracted = tokio::task::spawn_blocking(move || {
+                    extract_model_archive(
+                        &token,
+                        &archive_path,
+                        &extract_parent,
+                        &archive_stem,
+                        |done, total| {
+                            let _ = extract_app.emit(
+                                "download-progress",
+                                DownloadProgressEvent {
+                                    id: extract_dl_id.clone(),
+                                    kind: "model".to_string(),
+                                    label: extract_label.clone(),
+                                    downloaded_bytes: done,
+                                    total_bytes: total,
+                                    status: "extracting".to_string(),
+                                    error: None,
+                                },
+                            );
+                        },
+                    )
+                })
+                .await
+                .map_err(|e| format!("Archive extraction task failed: {}", e))?;
+
+                extracted?
+            } else {
+                fs::rename(&temp_path, &dest_path).map_err(|e| e.to_string())?;
+                dest_path
+            };
+            invalidate(state);
+            crate::llama_swap::sync_config(state).await?;
+
             let _ = app.emit(
                 "download-progress",
                 DownloadProgressEvent {
@@ -648,37 +843,94 @@ pub async fn download_hf_file(
                     kind: "model".to_string(),
                     label,
                     downloaded_bytes: bytes,
-                    total_bytes: if expected_size > 0 { expected_size } else { bytes },
+                    total_bytes: if expected_size > 0 {
+                        expected_size
+                    } else {
+                        bytes
+                    },
                     status: "done".to_string(),
                     error: None,
                 },
             );
-            let _ = crate::llama_swap::write_config_yaml(state);
-            Ok(dest_path.to_string_lossy().to_string())
+
+            Ok(final_path.to_string_lossy().to_string())
         }
-        Err(err) => {
-            let _ = fs::remove_file(&temp_path);
-            let _ = app.emit(
-                "download-progress",
-                DownloadProgressEvent {
-                    id: dl_id,
-                    kind: "model".to_string(),
-                    label,
-                    downloaded_bytes: 0,
-                    total_bytes: expected_size,
-                    status: "error".to_string(),
-                    error: Some(err.clone()),
-                },
-            );
-            Err(err)
-        }
+        Err(err) => Err(err),
     }
 }
 
-fn infer_gguf_backend_and_task(lower: &str) -> (&'static str, &'static str) {
-    if lower.contains("flux") || lower.contains("sdxl") || lower.contains("sd3") || lower.contains("stable-diffusion") {
+pub(crate) fn compute_model_routability(
+    state: &AppState,
+    backend_id: &str,
+    has_installed_backend: bool,
+    custom_cmd: Option<&str>,
+) -> (bool, Option<String>) {
+    if custom_cmd.map(|s| !s.trim().is_empty()).unwrap_or(false) {
+        return (true, None);
+    }
+
+    if let Ok(customs) = state.custom_backends.lock() {
+        if customs.iter().any(|c| c.id == backend_id) {
+            return (has_installed_backend, None);
+        }
+    }
+
+    if let Some(spec) = BACKEND_CATALOG.iter().find(|b| b.id == backend_id) {
+        return (
+            spec.routable && has_installed_backend,
+            spec.runtime_note.map(|s| s.to_string()),
+        );
+    }
+
+    (false, None)
+}
+
+pub async fn test_hf_token(state: &AppState, token: &str) -> Result<String, String> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a Hugging Face token first.".to_string());
+    }
+    let resp = state
+        .http_client
+        .get("https://huggingface.co/api/whoami-v2")
+        .bearer_auth(trimmed)
+        .timeout(std::time::Duration::from_secs(12))
+        .send()
+        .await
+        .map_err(|e| format!("Network error contacting Hugging Face: {}", e))?;
+
+    if !resp.status().is_success() {
+        return Err(format!(
+            "Token rejected by Hugging Face (HTTP {}).",
+            resp.status().as_u16()
+        ));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid response from Hugging Face: {}", e))?;
+    let name = json
+        .get("name")
+        .and_then(|v| v.as_str())
+        .or_else(|| json.get("fullname").and_then(|v| v.as_str()))
+        .unwrap_or("authenticated user");
+
+    Ok(format!("Valid token for {}", name))
+}
+
+pub(crate) fn infer_gguf_backend_and_task(lower: &str) -> (&'static str, &'static str) {
+    if lower.contains("flux")
+        || lower.contains("sdxl")
+        || lower.contains("sd3")
+        || lower.contains("stable-diffusion")
+    {
         ("stable-diffusion.cpp", "image")
-    } else if lower.contains("embed") || lower.contains("bge-") || lower.contains("nomic-embed") || lower.contains("rerank") {
+    } else if lower.contains("embed")
+        || lower.contains("bge-")
+        || lower.contains("nomic-embed")
+        || lower.contains("rerank")
+    {
         ("llama.cpp", "embed")
     } else if lower.contains("vl") || lower.contains("vision") || lower.contains("llava") {
         ("llama.cpp", "vision")
@@ -687,34 +939,278 @@ fn infer_gguf_backend_and_task(lower: &str) -> (&'static str, &'static str) {
     }
 }
 
+fn hf_pipeline_tag_for_task(
+    task_filter: Option<&str>,
+    format_filter: &str,
+) -> Option<&'static str> {
+    match task_filter.map(str::trim) {
+        Some("chat") => Some("text-generation"),
+        Some("vision") => Some("image-text-to-text"),
+        Some("image") => Some("text-to-image"),
+        Some("embed") => Some("feature-extraction"),
+        Some("audio") if format_filter != "whisper" => Some("automatic-speech-recognition"),
+        _ => None,
+    }
+}
+
+fn build_hf_search_query(query: &str, format_filter: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if format_filter == "whisper" {
+        if trimmed.is_empty() {
+            return Some("whisper ggml".to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("ggml") || lower.contains("whisper.cpp") {
+            Some(trimmed.to_string())
+        } else if lower.contains("whisper") {
+            Some(format!("{} ggml", trimmed))
+        } else {
+            Some(format!("whisper ggml {}", trimmed))
+        }
+    } else if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn should_include_official_whisper_repo(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const OFFICIAL_TOKENS: &[&str] = &[
+        "whisper",
+        "ggml",
+        "ggerganov",
+        "turbo",
+        "large",
+        "medium",
+        "small",
+        "base",
+        "tiny",
+        "v3",
+        "v2",
+        "v1",
+        "en",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '.')
+        .filter(|tok| !tok.is_empty())
+        .all(|tok| {
+            tok == "whisper.cpp"
+                || OFFICIAL_TOKENS.contains(&tok)
+                || tok.starts_with("q4")
+                || tok.starts_with("q5")
+                || tok.starts_with("q8")
+        })
+}
+
+fn extract_hf_architecture<'a>(
+    gguf: Option<&'a serde_json::Value>,
+    config: Option<&'a serde_json::Value>,
+) -> Option<&'a str> {
+    gguf.and_then(|v| v.get("architecture"))
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            config
+                .and_then(|v| v.get("model_type"))
+                .and_then(|v| v.as_str())
+        })
+}
+
+#[cfg(test)]
 fn infer_hf_backend_and_task(
     repo_id: &str,
     pipeline_tag: Option<&str>,
+    library_name: Option<&str>,
     tags: &[String],
 ) -> (String, String) {
-    let id_lower = repo_id.to_ascii_lowercase();
-    let has_onnx = tags.iter().any(|t| t.eq_ignore_ascii_case("onnx")) || id_lower.contains("onnx");
-    let has_whisper = id_lower.contains("whisper")
-        || tags.iter().any(|t| t.eq_ignore_ascii_case("whisper"));
+    infer_hf_backend_and_task_with_meta(repo_id, pipeline_tag, library_name, tags, None, None)
+}
 
-    let backend = if has_whisper && !has_onnx {
-        "whisper.cpp"
+fn infer_hf_backend_and_task_with_meta(
+    repo_id: &str,
+    pipeline_tag: Option<&str>,
+    library_name: Option<&str>,
+    tags: &[String],
+    architecture: Option<&str>,
+    siblings: Option<&[&str]>,
+) -> (String, String) {
+    let id_lower = repo_id.to_ascii_lowercase();
+    let (owner_lower, repo_lower) = match id_lower.split_once('/') {
+        Some((owner, repo)) => (owner, repo),
+        None => ("", id_lower.as_str()),
+    };
+
+    let arch_lower = architecture.map(|a| a.to_ascii_lowercase());
+    let has_non_whisper_arch = arch_lower
+        .as_deref()
+        .map(|a| !a.is_empty() && !a.starts_with("whisper"))
+        .unwrap_or(false);
+    let is_whisper_arch = arch_lower
+        .as_deref()
+        .map(|a| a.starts_with("whisper"))
+        .unwrap_or(false);
+    let is_sd_arch = arch_lower
+        .as_deref()
+        .map(|a| {
+            a.contains("flux")
+                || a.contains("sdxl")
+                || a.contains("sd3")
+                || a.contains("stable-diffusion")
+        })
+        .unwrap_or(false);
+    let is_non_audio_pipeline = matches!(
+        pipeline_tag,
+        Some("text-generation")
+            | Some("text2text-generation")
+            | Some("conversational")
+            | Some("feature-extraction")
+            | Some("sentence-similarity")
+            | Some("text-to-image")
+            | Some("image-to-image")
+            | Some("image-text-to-text")
+            | Some("fill-mask")
+            | Some("token-classification")
+            | Some("text-classification")
+            | Some("question-answering")
+            | Some("summarization")
+            | Some("translation")
+    );
+
+    let has_gguf_files = siblings
+        .map(|files| {
+            files
+                .iter()
+                .any(|f| f.to_ascii_lowercase().ends_with(".gguf"))
+        })
+        .unwrap_or(false);
+    let has_whisper_ggml_files = siblings
+        .map(|files| {
+            files.iter().any(|f| {
+                let fl = f.to_ascii_lowercase();
+                fl.ends_with(".bin") && (fl.contains("ggml") || fl.contains("whisper"))
+            })
+        })
+        .unwrap_or(false);
+    let has_sherpa_files = siblings
+        .map(|files| {
+            files.iter().any(|f| {
+                let fl = f.to_ascii_lowercase();
+                strip_archive_ext(&fl).is_some() && fl.contains("sherpa-onnx")
+            })
+        })
+        .unwrap_or(false);
+    let has_onnx_files = siblings
+        .map(|files| {
+            files
+                .iter()
+                .any(|f| f.to_ascii_lowercase().ends_with(".onnx"))
+        })
+        .unwrap_or(false);
+
+    let has_sherpa = repo_lower.contains("sherpa-onnx")
+        || has_sherpa_files
+        || library_name
+            .map(|l| l.eq_ignore_ascii_case("sherpa-onnx"))
+            .unwrap_or(false)
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("sherpa-onnx"));
+    let has_onnx = has_onnx_files
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("onnx"))
+        || repo_lower.contains("onnx");
+    let has_whisper = !has_non_whisper_arch
+        && !is_non_audio_pipeline
+        && (is_whisper_arch
+            || has_whisper_ggml_files
+            || repo_lower.contains("whisper")
+            || tags.iter().any(|t| t.eq_ignore_ascii_case("whisper")));
+    let is_mlx = owner_lower == "mlx-community"
+        || repo_lower.ends_with("-mlx")
+        || repo_lower.contains("-mlx-")
+        || library_name
+            .map(|l| l.eq_ignore_ascii_case("mlx"))
+            .unwrap_or(false)
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("mlx"));
+    let is_ct2 = repo_lower.contains("faster-whisper")
+        || repo_lower.ends_with("-ct2")
+        || repo_lower.contains("-ct2-")
+        || repo_lower.contains("ctranslate2")
+        || library_name
+            .map(|l| l.eq_ignore_ascii_case("ctranslate2"))
+            .unwrap_or(false)
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("ctranslate2"));
+    let has_gguf = has_gguf_files
+        || repo_lower.contains("gguf")
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("gguf"));
+    let has_whisper_ggml = has_whisper_ggml_files
+        || repo_lower.contains("whisper.cpp")
+        || repo_lower.contains("ggml")
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("ggml"));
+    let has_transformers = library_name
+        .map(|l| l.eq_ignore_ascii_case("transformers"))
+        .unwrap_or(false)
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("transformers"));
+    let has_safetensors = tags.iter().any(|t| t.eq_ignore_ascii_case("safetensors"));
+    let has_diffusers = library_name
+        .map(|l| l.eq_ignore_ascii_case("diffusers"))
+        .unwrap_or(false)
+        || tags.iter().any(|t| t.eq_ignore_ascii_case("diffusers"));
+    let is_transformers_only = has_transformers || has_safetensors;
+    let is_sd_repo = is_sd_arch
+        || repo_lower.contains("flux")
+        || repo_lower.contains("sdxl")
+        || repo_lower.contains("sd3")
+        || repo_lower.contains("stable-diffusion");
+
+    let backend = if has_sherpa {
+        "sherpa-onnx"
+    } else if is_mlx {
+        "mlx"
+    } else if is_ct2 {
+        "ctranslate2"
+    } else if has_whisper && !has_onnx {
+        if has_gguf {
+            "whisper-gguf"
+        } else if has_whisper_ggml {
+            "whisper.cpp"
+        } else if is_transformers_only {
+            "transformers"
+        } else {
+            "whisper.cpp"
+        }
     } else if has_onnx {
-        "onnxruntime-genai"
-    } else if id_lower.contains("flux") || id_lower.contains("sdxl") || id_lower.contains("sd3") {
+        "onnx"
+    } else if has_gguf {
+        if is_sd_repo {
+            "stable-diffusion.cpp"
+        } else {
+            "llama.cpp"
+        }
+    } else if has_diffusers {
+        "diffusers"
+    } else if has_transformers {
+        "transformers"
+    } else if has_safetensors {
+        "safetensors"
+    } else if is_sd_repo {
         "stable-diffusion.cpp"
     } else {
         "llama.cpp"
     };
 
     let task = match pipeline_tag {
-        Some("automatic-speech-recognition") | Some("text-to-speech") | Some("audio-classification") => "audio",
+        Some("automatic-speech-recognition")
+        | Some("text-to-speech")
+        | Some("audio-classification") => "audio",
         Some("text-to-image") | Some("image-to-image") => "image",
         Some("feature-extraction") | Some("sentence-similarity") => "embed",
         Some("image-text-to-text") => "vision",
         _ => {
-            if has_whisper {
+            if has_sherpa || has_whisper {
                 "audio"
+            } else if is_sd_repo {
+                "image"
             } else {
                 "chat"
             }
@@ -724,9 +1220,145 @@ fn infer_hf_backend_and_task(
     (backend.to_string(), task.to_string())
 }
 
-fn extract_quantization(filename: &str) -> Option<String> {
-    let re = Regex::new(r"(?i)(IQ[1-4]_[A-Z0-9]+|Q[2-8]_[0-9A-Z_]+|BF16|F16|F32)").ok()?;
-    re.find(filename).map(|m| m.as_str().to_ascii_uppercase())
+fn strip_archive_ext(filename: &str) -> Option<String> {
+    let lower = filename.to_ascii_lowercase();
+    for ext in [".tar.bz2", ".tbz2", ".tar.gz", ".tgz"] {
+        if lower.ends_with(ext) && filename.len() > ext.len() {
+            return Some(filename[..filename.len() - ext.len()].to_string());
+        }
+    }
+    None
+}
+
+fn is_downloadable_hf_file(rfilename: &str, inferred_backend: &str) -> bool {
+    let lower = rfilename.to_ascii_lowercase();
+    if matches!(inferred_backend, "mlx" | "ctranslate2" | "whisper-gguf") {
+        return false;
+    }
+
+    if inferred_backend == "whisper.cpp" {
+        return lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper"));
+    }
+
+    if (lower.ends_with(".gguf") && (inferred_backend == "llama.cpp" || !lower.contains("whisper")))
+        || lower.ends_with(".onnx")
+        || (lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper")))
+    {
+        return true;
+    }
+
+    if strip_archive_ext(&lower).is_some() {
+        let is_non_windows = lower.contains("coreml")
+            || lower.contains("apple")
+            || lower.contains("macos")
+            || lower.contains("ios")
+            || lower.contains("android");
+        let is_onnx_archive = inferred_backend == "sherpa-onnx"
+            || lower.contains("sherpa-onnx")
+            || lower.contains("onnx");
+        return is_onnx_archive && !is_non_windows;
+    }
+
+    false
+}
+
+fn bundle_files(dir: &Path) -> Result<std::collections::BTreeMap<PathBuf, u64>, String> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in WalkDir::new(dir).min_depth(1) {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            return Err("Unsupported linked model file".into());
+        }
+        let relative = entry.path().strip_prefix(dir).map_err(|e| e.to_string())?;
+        if relative != Path::new(".tonic-managed") {
+            files.insert(
+                relative.to_owned(),
+                entry.metadata().map_err(|e| e.to_string())?.len(),
+            );
+        }
+    }
+    Ok(files)
+}
+fn verify_bundle(dir: &Path) -> Result<(), String> {
+    let manifest = fs::read(dir.join(".tonic-managed"))
+        .map_err(|_| "This folder is unmanaged. Manage it in Explorer instead.")?;
+    let files: std::collections::BTreeMap<PathBuf, u64> =
+        serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
+    if files != bundle_files(dir)? {
+        return Err("Model folder contents changed. Manage it in Explorer instead.".into());
+    }
+    Ok(())
+}
+fn extract_model_archive<F>(
+    token: &tokio_util::sync::CancellationToken,
+    archive_path: &Path,
+    dest_dir: &Path,
+    archive_stem: &str,
+    on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u64, u64),
+{
+    let temp = tempfile::Builder::new()
+        .prefix(".tonic-")
+        .tempdir_in(dest_dir)
+        .map_err(|e| e.to_string())?;
+    let stage_dir = temp.path().join("model");
+    fs::create_dir(&stage_dir).map_err(|e| e.to_string())?;
+    crate::archives::extract_archive_with_progress(token, archive_path, &stage_dir, on_progress)?;
+    if token.is_cancelled() {
+        return Err("Download cancelled".into());
+    }
+    let entries: Vec<PathBuf> = fs::read_dir(&stage_dir)
+        .map_err(|e| format!("Failed to inspect extracted archive: {}", e))?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+
+    let final_dir = dest_dir.join(archive_stem);
+
+    let stage = if entries.len() == 1 && entries[0].is_dir() {
+        &entries[0]
+    } else {
+        &stage_dir
+    };
+    if !WalkDir::new(stage).into_iter().flatten().any(|e| {
+        e.file_type().is_file()
+            && e.path()
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("onnx"))
+            && e.path()
+                .parent()
+                .is_some_and(|p| p.join("tokens.txt").is_file())
+    }) {
+        return Err("Missing ONNX model or tokens.txt".into());
+    }
+    if final_dir.try_exists().map_err(|e| e.to_string())? {
+        verify_bundle(&final_dir)?;
+    }
+    let manifest = serde_json::to_vec(&bundle_files(stage)?).map_err(|e| e.to_string())?;
+    fs::write(stage.join(".tonic-managed"), manifest).map_err(|e| e.to_string())?;
+    if token.is_cancelled() {
+        return Err("Download cancelled".into());
+    }
+    crate::persistence::activate(stage, &final_dir, || Ok(()))?;
+    Ok(final_dir)
+}
+
+pub(crate) fn extract_quantization(filename: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:^|[^a-z0-9])(PTQ[12]_[0-9A-Z_]+|PQ[12]_[0-9A-Z_]+|TQ[12]_[0-9A-Z_]+|IQ[1-4]_[A-Z0-9]+|Q[1-8]_[0-9A-Z_]+|MXFP[48](?:_MOE)?|BF16|FP16|FP32|F16|F32|INT8|INT4)(?:$|[^a-z0-9])",
+        )
+        .expect("quantization pattern")
+    });
+    re.captures(filename)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_ascii_uppercase())
 }
 
 pub fn sanitize_model_id(name: &str) -> String {
@@ -741,7 +1373,7 @@ pub fn sanitize_model_id(name: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn dir_size(dir: &Path) -> u64 {
+pub(crate) fn dir_size(dir: &Path) -> u64 {
     WalkDir::new(dir)
         .max_depth(3)
         .into_iter()
@@ -763,4 +1395,311 @@ fn urlencoding(input: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_sherpa_onnx_backend_before_generic_onnx() {
+        let tags = vec![
+            "asr".to_string(),
+            "onnx".to_string(),
+            "sherpa-onnx".to_string(),
+        ];
+        let (backend, task) = infer_hf_backend_and_task(
+            "OpenWhispr/ribbon-1",
+            Some("automatic-speech-recognition"),
+            Some("sherpa-onnx"),
+            &tags,
+        );
+        assert_eq!(backend, "sherpa-onnx");
+        assert_eq!(task, "audio");
+    }
+
+    #[test]
+    fn filters_ribbon_repo_files_to_sherpa_archives() {
+        let files = [
+            "README.md",
+            "clean/clean_mode_adapter.safetensors",
+            "coreml/openwhispr-ribbon-1-coreml.zip",
+            "coreml/openwhispr-ribbon-1-coreml.zip.sha256",
+            "onnx/manifest.json",
+            "onnx/sherpa-onnx-ribbon-1-int8.tar.bz2",
+            "onnx/sherpa-onnx-ribbon-1-clean-int8.tar.bz2",
+            "ribbon-1.nemo",
+        ];
+        let kept: Vec<&str> = files
+            .into_iter()
+            .filter(|f| is_downloadable_hf_file(f, "sherpa-onnx"))
+            .collect();
+        assert_eq!(
+            kept,
+            vec![
+                "onnx/sherpa-onnx-ribbon-1-int8.tar.bz2",
+                "onnx/sherpa-onnx-ribbon-1-clean-int8.tar.bz2",
+            ]
+        );
+    }
+
+    #[test]
+    fn extracts_gguf_and_onnx_quantizations() {
+        assert_eq!(
+            extract_quantization("Qwen2.5-7B-Instruct-Q4_K_M.gguf").as_deref(),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            extract_quantization("onnx/sherpa-onnx-ribbon-1-int8.tar.bz2").as_deref(),
+            Some("INT8")
+        );
+        assert_eq!(
+            extract_quantization("model-fp16.onnx").as_deref(),
+            Some("FP16")
+        );
+        assert_eq!(
+            extract_quantization("Ternary-Bonsai-2-27B-PTQ1_0.gguf").as_deref(),
+            Some("PTQ1_0")
+        );
+        assert_eq!(
+            extract_quantization("Ternary-Bonsai-2-27B-PQ2_0.gguf").as_deref(),
+            Some("PQ2_0")
+        );
+        assert_eq!(
+            extract_quantization("BitNet-b1.58-TQ1_0.gguf").as_deref(),
+            Some("TQ1_0")
+        );
+        assert_eq!(
+            extract_quantization("Qwen4-35B-A3B-MXFP4_MOE.gguf").as_deref(),
+            Some("MXFP4_MOE")
+        );
+    }
+
+    #[test]
+    fn strips_supported_archive_extensions() {
+        assert_eq!(
+            strip_archive_ext("sherpa-onnx-ribbon-1-int8.tar.bz2").as_deref(),
+            Some("sherpa-onnx-ribbon-1-int8")
+        );
+        assert_eq!(strip_archive_ext("model.tar.gz").as_deref(), Some("model"));
+        assert_eq!(strip_archive_ext("model.gguf"), None);
+    }
+
+    #[test]
+    fn builds_whisper_scoped_search_queries() {
+        assert_eq!(
+            build_hf_search_query("", "whisper").as_deref(),
+            Some("whisper ggml")
+        );
+        assert_eq!(
+            build_hf_search_query("turbo", "whisper").as_deref(),
+            Some("whisper ggml turbo")
+        );
+        assert_eq!(
+            build_hf_search_query("whisper-large-v3-turbo", "whisper").as_deref(),
+            Some("whisper-large-v3-turbo ggml")
+        );
+        assert_eq!(
+            build_hf_search_query("ggerganov/whisper.cpp", "whisper").as_deref(),
+            Some("ggerganov/whisper.cpp")
+        );
+        assert_eq!(
+            build_hf_search_query("qwen", "gguf").as_deref(),
+            Some("qwen")
+        );
+        assert_eq!(build_hf_search_query("", "all"), None);
+    }
+
+    #[test]
+    fn maps_task_filter_to_hf_pipeline_tag() {
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("chat"), "gguf"),
+            Some("text-generation")
+        );
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("vision"), "gguf"),
+            Some("image-text-to-text")
+        );
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("image"), "gguf"),
+            Some("text-to-image")
+        );
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("embed"), "gguf"),
+            Some("feature-extraction")
+        );
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("audio"), "onnx"),
+            Some("automatic-speech-recognition")
+        );
+        assert_eq!(hf_pipeline_tag_for_task(Some("audio"), "whisper"), None);
+        assert_eq!(hf_pipeline_tag_for_task(Some("all"), "gguf"), None);
+        assert_eq!(hf_pipeline_tag_for_task(None, "gguf"), None);
+    }
+
+    #[test]
+    fn distinguishes_whisper_cpp_from_incompatible_whisper_repos() {
+        let (backend, task) = infer_hf_backend_and_task(
+            "openai/whisper-large-v3-turbo",
+            Some("automatic-speech-recognition"),
+            Some("transformers"),
+            &[
+                "transformers".to_string(),
+                "safetensors".to_string(),
+                "whisper".to_string(),
+            ],
+        );
+        assert_eq!(backend, "transformers");
+        assert_eq!(task, "audio");
+
+        let (backend, _) = infer_hf_backend_and_task(
+            "dropbox-dash/faster-whisper-large-v3-turbo",
+            Some("automatic-speech-recognition"),
+            Some("ctranslate2"),
+            &["ctranslate2".to_string(), "whisper".to_string()],
+        );
+        assert_eq!(backend, "ctranslate2");
+
+        let (backend, _) = infer_hf_backend_and_task(
+            "mlx-community/whisper-large-v3-turbo",
+            Some("automatic-speech-recognition"),
+            Some("mlx"),
+            &["mlx".to_string(), "whisper".to_string()],
+        );
+        assert_eq!(backend, "mlx");
+
+        let (backend, _) = infer_hf_backend_and_task(
+            "handy-computer/whisper-large-v3-turbo-gguf",
+            Some("automatic-speech-recognition"),
+            None,
+            &["gguf".to_string(), "whisper".to_string()],
+        );
+        assert_eq!(backend, "whisper-gguf");
+
+        let (backend, task) = infer_hf_backend_and_task("ggerganov/whisper.cpp", None, None, &[]);
+        assert_eq!(backend, "whisper.cpp");
+        assert_eq!(task, "audio");
+    }
+
+    #[test]
+    fn does_not_misclassify_whisper_org_llms_as_whisper_gguf() {
+        let (backend, task) = infer_hf_backend_and_task(
+            "superwhisper/s1-mini-GGUF",
+            None,
+            None,
+            &["gguf".to_string()],
+        );
+        assert_eq!(backend, "llama.cpp");
+        assert_eq!(task, "chat");
+        assert!(is_downloadable_hf_file("s1-mini-Q4_K_M.gguf", &backend));
+
+        let (backend, task) = infer_hf_backend_and_task(
+            "superwhisper/s1-mini",
+            Some("text-generation"),
+            Some("transformers"),
+            &["transformers".to_string(), "safetensors".to_string()],
+        );
+        assert_eq!(backend, "transformers");
+        assert_eq!(task, "chat");
+
+        // Explicit non-whisper GGUF architecture and text-generation pipeline override whisper tags/names
+        let (backend, task) = infer_hf_backend_and_task_with_meta(
+            "someone/whisper-cleaner-GGUF",
+            Some("text-generation"),
+            None,
+            &["gguf".to_string(), "whisper".to_string()],
+            Some("qwen3"),
+            Some(&["whisper-cleaner-Q4_K_M.gguf"]),
+        );
+        assert_eq!(backend, "llama.cpp");
+        assert_eq!(task, "chat");
+        assert!(is_downloadable_hf_file(
+            "whisper-cleaner-Q4_K_M.gguf",
+            &backend
+        ));
+    }
+
+    #[test]
+    fn rejects_whisper_gguf_and_accepts_whisper_ggml_bin() {
+        assert!(!is_downloadable_hf_file(
+            "whisper-large-v3-turbo-Q4_K_M.gguf",
+            "whisper-gguf"
+        ));
+        assert!(!is_downloadable_hf_file(
+            "whisper-large-v3-turbo-Q4_K_M.gguf",
+            "whisper.cpp"
+        ));
+        assert!(is_downloadable_hf_file(
+            "ggml-large-v3-turbo-q5_0.bin",
+            "whisper.cpp"
+        ));
+    }
+
+    #[test]
+    fn includes_official_whisper_repo_for_standard_queries() {
+        assert!(should_include_official_whisper_repo(""));
+        assert!(should_include_official_whisper_repo("turbo"));
+        assert!(should_include_official_whisper_repo("large-v3-turbo"));
+        assert!(should_include_official_whisper_repo(
+            "ggerganov/whisper.cpp"
+        ));
+        assert!(!should_include_official_whisper_repo("kotoba japanese"));
+    }
+
+    #[test]
+    fn does_not_label_safetensors_or_transformers_repos_as_llama_cpp() {
+        let (backend, task) = infer_hf_backend_and_task(
+            "moondream/parakeet-redux",
+            Some("automatic-speech-recognition"),
+            None,
+            &["safetensors".to_string(), "parakeet_tdt".to_string()],
+        );
+        assert_eq!(backend, "safetensors");
+        assert_eq!(task, "audio");
+
+        let (backend, task) = infer_hf_backend_and_task(
+            "meta-llama/Llama-3.1-8B-Instruct",
+            Some("text-generation"),
+            Some("transformers"),
+            &["transformers".to_string(), "safetensors".to_string()],
+        );
+        assert_eq!(backend, "transformers");
+        assert_eq!(task, "chat");
+
+        let (backend, task) = infer_hf_backend_and_task(
+            "black-forest-labs/FLUX.1-dev",
+            Some("text-to-image"),
+            Some("diffusers"),
+            &["diffusers".to_string(), "safetensors".to_string()],
+        );
+        assert_eq!(backend, "diffusers");
+        assert_eq!(task, "image");
+
+        let (backend, _) = infer_hf_backend_and_task(
+            "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF",
+            Some("text-generation"),
+            None,
+            &["gguf".to_string(), "transformers".to_string()],
+        );
+        assert_eq!(backend, "llama.cpp");
+
+        let (backend, _) = infer_hf_backend_and_task(
+            "city96/FLUX.1-dev-gguf",
+            Some("text-to-image"),
+            None,
+            &["gguf".to_string()],
+        );
+        assert_eq!(backend, "stable-diffusion.cpp");
+    }
+
+    #[test]
+    fn parses_hf_gated_field_variants() {
+        assert!(!parse_hf_gated(None));
+        assert!(!parse_hf_gated(Some(&serde_json::json!(false))));
+        assert!(!parse_hf_gated(Some(&serde_json::json!("false"))));
+        assert!(!parse_hf_gated(Some(&serde_json::json!(""))));
+        assert!(parse_hf_gated(Some(&serde_json::json!(true))));
+        assert!(parse_hf_gated(Some(&serde_json::json!("auto"))));
+        assert!(parse_hf_gated(Some(&serde_json::json!("manual"))));
+    }
 }

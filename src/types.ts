@@ -1,3 +1,44 @@
+export type ConcurrencyMode = "single" | "byTask" | "concurrent";
+export type ModelConcurrency = "auto" | "coexist" | "exclusive";
+export type GpuFitMode = "auto" | "off";
+export type KvCachePreset = "q8_0" | "q4_0";
+
+export interface BackendCliCaps {
+  tuning?: number;
+  supportsFit: boolean;
+  supportsFaValue: boolean;
+  supportsKvQuant: boolean;
+  supportsMmproj: boolean;
+}
+
+export interface MmprojCandidate {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+}
+
+export interface GgufMemoryMeta {
+  tensors?: { elements:number; bytes:number; expertBytes:number; lookupBytes:number; byType:Record<string,number>; fileType:number|null; layers:Record<string,number> } | null;
+  architecture: string | null;
+  contextLength: number | null;
+  blockCount: number | null;
+  kvBytesPerTokenF16: number | null;
+  slidingWindow: number | null;
+  embeddingLength?: number | null;
+  feedForwardLength?: number | null;
+  expertCount?: number | null;
+  expertUsedCount?: number | null;
+  expertFeedForwardLength?: number | null;
+  expertSharedFeedForwardLength?: number | null;
+  loopCount?: number | null;
+  loopStart?: number | null;
+  loopEnd?: number | null;
+  recurrentLayerCount?: number | null;
+  totalParams?: number | null;
+  activeParamsPerToken?: number | null;
+  routedExpertFraction?: number | null;
+}
+
 export interface AppSettings {
   modelsDir: string;
   extraModelDirs: string[];
@@ -7,8 +48,31 @@ export interface AppSettings {
   listenPort: number;
   defaultTtlSecs: number;
   autoStartRouter: boolean;
+  sessionOnly: boolean;
+  preferredVariants: Record<string, string>;
+  startRouterOnWindowsStartup: boolean;
   hfToken: string;
   showTechnicalDetails: boolean;
+  concurrencyMode: ConcurrencyMode;
+  autoCheckUpdates: boolean;
+  skippedUpdateVersion: string | null;
+  mcpEnabled: boolean;
+  mcpPort: number;
+  mcpToken: string;
+}
+
+export interface McpServerStatus {
+  running: boolean;
+  enabled: boolean;
+  port: number;
+  endpointUrl: string;
+  requiresAuth: boolean;
+  error: string | null;
+}
+
+export interface VariantRuntimeStatus {
+  level: "ready" | "warning" | string;
+  message: string;
 }
 
 export interface BackendVariantView {
@@ -27,9 +91,12 @@ export interface BackendVariantView {
   executablePath: string | null;
   updateAvailable: boolean;
   externalDetected: boolean;
+  runtimeStatus: VariantRuntimeStatus | null;
+  cliCaps?: BackendCliCaps | null;
 }
 
 export interface BackendCardView {
+  autoVariant: string | null;
   id: string;
   name: string;
   category: "router" | "llm" | "audio" | "image" | string;
@@ -37,6 +104,8 @@ export interface BackendCardView {
   repo: string;
   license: string;
   primaryBinary: string;
+  routable: boolean;
+  runtimeNote: string | null;
   releaseUrl: string | null;
   variants: BackendVariantView[];
 }
@@ -69,12 +138,24 @@ export interface LocalModel {
   sourceDir: string;
   favorite: boolean;
   variantId: string | null;
+  parallelSlots: number | null;
   ctxSize: number | null;
   gpuLayers: number | null;
+  gpuFitMode: GpuFitMode;
+  kvCachePreset: KvCachePreset | null;
+  mmprojPath: string | null;
+  detectedMmprojPath: string | null;
+  detectedMmprojSizeBytes: number;
+  availableMmprojFiles: MmprojCandidate[];
+  ggufMeta: GgufMemoryMeta | null;
   extraArgs: string;
   ttlSecs: number | null;
   customCmd: string | null;
+  concurrency: ModelConcurrency;
+  preloadOnStart: boolean;
   hasInstalledBackend: boolean;
+  routable: boolean;
+  backendNote: string | null;
 }
 
 export interface ModelOverride {
@@ -82,12 +163,18 @@ export interface ModelOverride {
   favorite: boolean;
   backendId: string | null;
   variantId: string | null;
+  parallelSlots: number | null;
   ctxSize: number | null;
   gpuLayers: number | null;
+  gpuFitMode?: GpuFitMode | null;
+  kvCachePreset?: KvCachePreset | null;
+  mmprojPath?: string | null;
   extraArgs: string;
   ttlSecs: number | null;
   customCmd: string | null;
   task: string | null;
+  concurrency: ModelConcurrency | null;
+  preloadOnStart: boolean;
 }
 
 export interface HfModelSummary {
@@ -100,13 +187,17 @@ export interface HfModelSummary {
   lastModified: string | null;
   inferredBackend: string;
   inferredTask: string;
+  gated?: boolean;
 }
+
+export type HfFileRole = "model" | "mmproj" | "auxiliary";
 
 export interface HfFileEntry {
   rfilename: string;
   size: number;
   quantization: string | null;
   recommended: boolean;
+  fileRole?: HfFileRole | string;
 }
 
 export interface HfModelDetail {
@@ -118,6 +209,9 @@ export interface HfModelDetail {
   tags: string[];
   inferredBackend: string;
   inferredTask: string;
+  gated?: boolean;
+  accessBlocked?: boolean;
+  ggufMeta?: GgufMemoryMeta | null;
   files: HfFileEntry[];
 }
 
@@ -128,15 +222,36 @@ export interface DetectedModelDir {
   alreadyAdded: boolean;
 }
 
+export interface RunningModelInfo {
+  id: string;
+  state: string;
+}
+
 export interface RouterStatus {
   running: boolean;
   managedByTonic: boolean;
   endpointUrl: string;
   uiUrl: string;
+  listenHost?: string;
+  listenPort?: number;
+  uptimeSecs?: number | null;
   binaryPath: string | null;
   version: string | null;
   runningModels: string[];
+  runningModelStates?: RunningModelInfo[];
   configPath: string;
+}
+
+export interface ModelTestResult {
+  modelId: string;
+  latencyMs: number;
+  promptMs?: number | null;
+  generationMs?: number | null;
+  statusCode: number;
+  reply: string;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  tokensPerSec?: number | null;
 }
 
 export interface LogLine {
@@ -155,13 +270,62 @@ export interface DownloadProgressEvent {
   error: string | null;
 }
 
+export interface TrackedDownload extends DownloadProgressEvent {
+  speedBps?: number;
+  etaSecs?: number;
+  updatedAtMs?: number;
+}
+
+export type AppUpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "downloading"
+  | "verifying"
+  | "ready"
+  | "installing"
+  | "up_to_date"
+  | "error";
+
+export interface AppUpdateInfo {
+  currentVersion: string;
+  version: string;
+  publishedAt: string | null;
+  notes: string;
+  releaseUrl: string;
+}
+
+export interface AppUpdateState {
+  phase: AppUpdatePhase;
+  currentVersion: string;
+  isDevBuild: boolean;
+  lastCheckedAt: string | null;
+  downloadedBytes: number;
+  totalBytes: number;
+  info: AppUpdateInfo | null;
+  error: string | null;
+  releasesUrl: string;
+}
+
+export interface TrackedAppUpdate extends AppUpdateState {
+  speedBps?: number;
+  etaSecs?: number;
+  updatedAtMs?: number;
+}
+
 export interface GpuInfo {
   name: string;
   vendor: string;
   vramUsedMb: number | null;
   vramTotalMb: number | null;
   utilizationPct: number | null;
+  memoryUtilizationPct?: number | null;
   temperatureC: number | null;
+  powerDrawW?: number | null;
+  powerLimitW?: number | null;
+  driverVersion?: string | null;
+  cudaVersion?: string | null;
+  telemetryLive?: boolean;
 }
 
 export interface DiskStorageInfo {
@@ -174,20 +338,149 @@ export interface RunningInferenceProcess {
   pid: number;
   name: string;
   memoryMb: number;
+  vramMb?: number | null;
+  cpuUsagePct?: number;
   cmd: string;
+  managedByTonic: boolean;
+  role?: "router" | "worker" | string;
+}
+
+export interface TelemetrySample {
+  ts: number;
+  cpuPct: number;
+  ramPct: number;
+  gpuVramPcts: number[];
+  gpuUtilPcts: (number | null)[];
 }
 
 export interface SystemSnapshot {
+  cpuName?: string; physicalCores?: number; logicalCores?: number;
   osName: string;
   cpuUsagePct: number;
   ramUsedBytes: number;
   ramTotalBytes: number;
+  ramBandwidthGbs?: number | null;
   gpus: GpuInfo[];
   storage: DiskStorageInfo;
   inferenceProcesses: RunningInferenceProcess[];
 }
 
-export type AppTab = "models" | "backends" | "monitor" | "settings";
+export interface ChatImageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  dataUrl: string;
+}
+
+export interface ChatMetrics {
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  tokensPerSec?: number | null;
+  ttftMs?: number | null;
+  durationMs?: number | null;
+}
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "system";
+  content: string;
+  reasoning?: string | null;
+  images: ChatImageAttachment[];
+  createdAt: string;
+  modelId?: string | null;
+  metrics?: ChatMetrics | null;
+  error?: string | null;
+}
+
+export interface ModelDefaultSampling {
+  temperature: number | null;
+  topP: number | null;
+  minP: number | null;
+  topK: number | null;
+  repeatPenalty: number | null;
+  presencePenalty: number | null;
+}
+
+export interface ModelCapabilities {
+  modelId: string;
+  source: "live" | "gguf" | "unknown" | string;
+  architecture: string | null;
+  contextLength: number | null;
+  supportsThinking: boolean;
+  supportsEnableThinking: boolean;
+  supportsReasoningEffort: boolean;
+  reasoningEffortLevels: string[];
+  reasoningEffortRejected: string[];
+  supportsSystemRole: boolean;
+  supportsVision: boolean;
+  defaultSampling: ModelDefaultSampling;
+}
+
+export interface ChatParams {
+  systemPrompt: string;
+  temperature: number | null;
+  topP: number | null;
+  minP: number | null;
+  topK: number | null;
+  repeatPenalty: number | null;
+  presencePenalty: number | null;
+  maxTokens: number | null;
+  seed: number | null;
+  enableThinking?: boolean | null;
+  reasoningEffort?: string | null;
+  reasoningBudgetTokens?: number | null;
+}
+
+export const DEFAULT_CHAT_PARAMS: ChatParams = {
+  systemPrompt: "",
+  temperature: null,
+  topP: null,
+  minP: null,
+  topK: null,
+  repeatPenalty: null,
+  presencePenalty: null,
+  maxTokens: null,
+  seed: null,
+  enableThinking: null,
+  reasoningEffort: null,
+  reasoningBudgetTokens: null,
+};
+
+export interface ChatConversation {
+  id: string;
+  title: string;
+  modelId: string | null;
+  params: ChatParams;
+  messages: ChatMessage[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatConversationSummary {
+  id: string;
+  title: string;
+  modelId: string | null;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatStreamRequest {
+  streamId: string;
+  modelId: string;
+  messages: ChatMessage[];
+  params: ChatParams;
+}
+
+export interface ChatStreamEvent {
+  streamId: string;
+  kind: "status" | "delta" | "reasoning" | "done" | "error" | "cancelled";
+  content: string | null;
+  metrics: ChatMetrics | null;
+  error: string | null;
+}
+
+export type AppTab = "chat" | "models" | "backends" | "monitor" | "settings";
 
 export function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
@@ -199,6 +492,21 @@ export function formatBytes(bytes: number): string {
     idx++;
   }
   return `${val >= 100 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
+}
+
+export function formatSpeed(bps?: number): string {
+  if (!bps || bps <= 0) return "";
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatEta(secs?: number): string {
+  if (!secs || !Number.isFinite(secs) || secs <= 0) return "";
+  if (secs < 60) return `${Math.ceil(secs)}s left`;
+  const mins = Math.floor(secs / 60);
+  const rem = Math.ceil(secs % 60);
+  if (mins < 60) return `${mins}m ${rem}s left`;
+  const hrs = Math.floor(mins / 60);
+  return `${hrs}h ${mins % 60}m left`;
 }
 
 export function formatCount(n: number): string {

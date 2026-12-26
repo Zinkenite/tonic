@@ -1,24 +1,33 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
+  ArrowUpCircle,
   Box,
   Check,
   Copy,
   Download,
+  ExternalLink,
   Layers,
+  MessageSquare,
   Minus,
   Play,
+  RefreshCw,
+  RotateCw,
   Settings,
   Square,
-  Terminal,
+  Trash2,
   X,
 } from "lucide-react";
+import appIcon from "../assets/app-icon.png";
 import {
   formatBytes,
+  formatEta,
+  formatSpeed,
   type AppTab,
-  type DownloadProgressEvent,
   type RouterStatus,
+  type TrackedAppUpdate,
+  type TrackedDownload,
 } from "../types";
 
 interface TopBarProps {
@@ -27,9 +36,14 @@ interface TopBarProps {
   routerStatus: RouterStatus | null;
   routerBusy: boolean;
   onToggleRouter: () => void;
-  downloads: Record<string, DownloadProgressEvent>;
+  downloads: Record<string, TrackedDownload>;
   onCancelDownload: (id: string) => void;
-  onFocusSearch: () => void;
+  onClearFinishedDownloads: () => void;
+  appUpdate?: TrackedAppUpdate | null;
+  skippedUpdateVersion?: string | null;
+  hasUnsavedModelDraft?: boolean;
+  onOpenUpdateDialog?: () => void;
+  onMaximizedChange?: (maximized: boolean) => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -40,28 +54,71 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleRouter,
   downloads,
   onCancelDownload,
+  onClearFinishedDownloads,
+  appUpdate,
+  skippedUpdateVersion,
+  hasUnsavedModelDraft,
+  onOpenUpdateDialog,
+  onMaximizedChange,
 }) => {
   const [showDownloads, setShowDownloads] = useState(false);
   const [copied, setCopied] = useState(false);
   const [isMaximized, setIsMaximized] = useState(false);
+  const downloadsRef = useRef<HTMLDivElement>(null);
 
   const downloadList = Object.values(downloads);
   const activeCount = downloadList.filter(
     (d) => d.status === "downloading" || d.status === "extracting"
   ).length;
+  const finishedCount = downloadList.filter(
+    (d) => d.status !== "downloading" && d.status !== "extracting"
+  ).length;
 
   useEffect(() => {
     const win = getCurrentWindow();
-    win.isMaximized().then(setIsMaximized).catch(() => {});
-    const unlistenPromise = win.onResized(() => {
-      win.isMaximized().then(setIsMaximized).catch(() => {});
-    });
+    const sync = () => {
+      win
+        .isMaximized()
+        .then((val) => {
+          setIsMaximized(val);
+          onMaximizedChange?.(val);
+        })
+        .catch(() => {});
+    };
+    sync();
+    const unlistenPromise = win.onResized(sync);
     return () => {
       unlistenPromise.then((u) => u()).catch(() => {});
     };
-  }, []);
+  }, [onMaximizedChange]);
+
+  useEffect(() => {
+    if (!showDownloads) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (
+        downloadsRef.current &&
+        !downloadsRef.current.contains(e.target as Node)
+      ) {
+        setShowDownloads(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowDownloads(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [showDownloads]);
 
   const navItems: { id: AppTab; label: string; icon: React.ReactNode }[] = [
+    {
+      id: "chat",
+      label: "Chat",
+      icon: <MessageSquare className="w-3.5 h-3.5" />,
+    },
     { id: "models", label: "Models", icon: <Box className="w-3.5 h-3.5" /> },
     {
       id: "backends",
@@ -99,47 +156,128 @@ export const TopBar: React.FC<TopBarProps> = ({
     getCurrentWindow().close().catch(() => {});
   };
 
+  const shortEndpoint = (() => {
+    if (!routerStatus) return ":8080/v1";
+    try {
+      const u = new URL(routerStatus.endpointUrl);
+      return `:${u.port || "80"}${u.pathname}`;
+    } catch {
+      return routerStatus.endpointUrl;
+    }
+  })();
+
+  const isExternalRunning = Boolean(
+    routerStatus?.running && !routerStatus.managedByTonic
+  );
+
+  const showUpdatePill = Boolean(
+    appUpdate &&
+      onOpenUpdateDialog &&
+      ((appUpdate.phase === "available" &&
+        appUpdate.info &&
+        appUpdate.info.version !== skippedUpdateVersion) ||
+        appUpdate.phase === "downloading" ||
+        appUpdate.phase === "verifying" ||
+        appUpdate.phase === "ready" ||
+        appUpdate.phase === "installing")
+  );
+
+  const updatePct =
+    appUpdate && appUpdate.totalBytes > 0
+      ? Math.min(
+          100,
+          Math.round((appUpdate.downloadedBytes / appUpdate.totalBytes) * 100)
+        )
+      : null;
+
+  const updateVersionTag = appUpdate?.info
+    ? appUpdate.info.version.startsWith("v")
+      ? appUpdate.info.version
+      : `v${appUpdate.info.version}`
+    : "";
+
   return (
     <header
       data-tauri-drag-region
       onDoubleClick={(e) => {
-        if (e.target === e.currentTarget) {
+        if (
+          (e.target as HTMLElement).closest("button, input, a") === null
+        ) {
           handleToggleMaximize();
         }
       }}
       className="h-[52px] shrink-0 bg-[#0f131b] border-b border-[#1c2332] pl-4 pr-2 flex items-center justify-between gap-3 select-none relative z-30"
     >
-      {/* Left Brand */}
+      {/* Left Brand + Subtle Update Pill */}
       <div
         data-tauri-drag-region
-        className="flex items-center gap-2.5 min-w-[150px]"
+        className="flex items-center gap-2.5 min-w-[130px]"
       >
-        <div
+        <img
           data-tauri-drag-region
-          className="w-7 h-7 rounded-full bg-[#151a24] border border-[#f5a623]/70 flex items-center justify-center shadow-[0_0_12px_rgba(245,166,35,0.14)]"
-        >
-          <span className="text-xs font-extrabold text-[#f5b038] tracking-tight pointer-events-none">
-            T
-          </span>
-        </div>
+          src={appIcon}
+          alt="Tonic"
+          draggable={false}
+          className="w-7 h-7 object-contain pointer-events-none drop-shadow-[0_0_10px_rgba(245,166,35,0.16)]"
+        />
         <span
           data-tauri-drag-region
           className="text-sm font-semibold tracking-tight text-[#f3f6fb]"
         >
           Tonic
         </span>
-        <span
-          title={
-            routerStatus?.running
-              ? `llama-swap running (${routerStatus.endpointUrl})`
-              : "llama-swap stopped"
-          }
-          className={`w-2 h-2 rounded-full transition-colors ${
-            routerStatus?.running
-              ? "bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]"
-              : "bg-slate-600"
-          }`}
-        />
+
+        {showUpdatePill && appUpdate && onOpenUpdateDialog && (
+          <button
+            type="button"
+            onClick={onOpenUpdateDialog}
+            title={
+              appUpdate.phase === "ready"
+                ? `Tonic ${updateVersionTag} is ready to install`
+                : appUpdate.phase === "downloading"
+                  ? `Downloading Tonic ${updateVersionTag}`
+                  : appUpdate.phase === "verifying"
+                    ? "Verifying update signature"
+                    : appUpdate.phase === "installing"
+                      ? "Installing Tonic update"
+                      : `Update available: Tonic ${updateVersionTag}`
+            }
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+              appUpdate.phase === "ready"
+                ? "bg-emerald-500/15 hover:bg-emerald-500/22 border-emerald-500/35 text-emerald-300"
+                : "bg-[#261e12] hover:bg-[#312617] border-[#f5a623]/35 text-[#f5b038]"
+            }`}
+          >
+            {appUpdate.phase === "ready" ? (
+              <>
+                <RotateCw className="w-3 h-3 shrink-0" />
+                <span>Restart to update</span>
+              </>
+            ) : appUpdate.phase === "downloading" ? (
+              <>
+                <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                <span className="font-mono">
+                  {updatePct !== null ? `${updatePct}%` : "Updating..."}
+                </span>
+              </>
+            ) : appUpdate.phase === "verifying" ? (
+              <>
+                <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                <span>Verifying...</span>
+              </>
+            ) : appUpdate.phase === "installing" ? (
+              <>
+                <RefreshCw className="w-3 h-3 animate-spin shrink-0" />
+                <span>Installing...</span>
+              </>
+            ) : (
+              <>
+                <ArrowUpCircle className="w-3 h-3 shrink-0" />
+                <span className="font-mono">{updateVersionTag}</span>
+              </>
+            )}
+          </button>
+        )}
       </div>
 
       {/* Center Nav Pill */}
@@ -158,89 +296,104 @@ export const TopBar: React.FC<TopBarProps> = ({
             >
               {item.icon}
               <span>{item.label}</span>
+              {item.id === "models" && hasUnsavedModelDraft && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-[#f5a623]"
+                  title="Unsaved model configuration changes"
+                />
+              )}
             </button>
           );
         })}
       </nav>
 
-      {/* Right Controls + Window Buttons */}
+      {/* Right Unified Router Cluster + Downloads + Window Controls */}
       <div className="flex items-center gap-2">
-        {/* Router Status Pill (click copies /v1 URL) */}
         {routerStatus && (
-          <button
-            onClick={handleCopyEndpoint}
-            title={`Click to copy API URL: ${routerStatus.endpointUrl}`}
-            className="hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#141a24] hover:bg-[#1a2230] border border-[#222c3e] text-xs text-[#9aa4b8] hover:text-[#e6ecf5] transition-colors cursor-pointer"
-          >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                routerStatus.running ? "bg-emerald-400" : "bg-slate-500"
-              }`}
-            />
-            <span>
-              {copied
-                ? "Copied /v1 URL"
-                : routerStatus.running
-                  ? `Router: Running${routerStatus.runningModels.length > 0 ? ` (${routerStatus.runningModels.length})` : ""}`
-                  : "Router: Stopped"}
-            </span>
-            {copied ? (
-              <Check className="w-3 h-3 text-emerald-400" />
-            ) : (
-              <Copy className="w-3 h-3 text-[#657086]" />
-            )}
-          </button>
-        )}
+          <div className="flex items-center rounded-lg bg-[#141a24] border border-[#222c3e] overflow-hidden">
+            {/* Clickable Status & Endpoint Copy Segment */}
+            <button
+              onClick={handleCopyEndpoint}
+              title={`Click to copy API endpoint: ${routerStatus.endpointUrl}`}
+              className="flex items-center gap-2 px-2.5 py-1.5 text-xs text-[#9aa4b8] hover:text-[#e6ecf5] hover:bg-[#1a2230] transition-colors cursor-pointer"
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  routerStatus.running
+                    ? "bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]"
+                    : "bg-slate-500"
+                }`}
+              />
+              <span className="font-mono text-[11px]">
+                {copied ? "Copied!" : shortEndpoint}
+              </span>
+              {routerStatus.running && routerStatus.runningModels.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 text-[10px] font-mono">
+                  {routerStatus.runningModels.length}
+                </span>
+              )}
+              {isExternalRunning && (
+                <span
+                  className="px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-300 border border-sky-500/25 text-[10px]"
+                  title="Running externally (not started by Tonic)"
+                >
+                  Ext
+                </span>
+              )}
+              {copied ? (
+                <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+              ) : (
+                <Copy className="w-3 h-3 text-[#657086] shrink-0" />
+              )}
+            </button>
 
-        {/* Primary Router CTA */}
-        {routerStatus && (
-          <button
-            onClick={onToggleRouter}
-            disabled={routerBusy}
-            className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
-              routerStatus.running
-                ? "bg-[#1a2230] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/35 border border-[#293448] text-[#d5deed]"
-                : "bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] shadow-[0_1px_12px_rgba(245,166,35,0.22)]"
-            }`}
-            title={
-              routerStatus.running
-                ? "Stop llama-swap router"
-                : "Start llama-swap router"
-            }
-          >
-            {routerStatus.running ? (
-              <>
-                <Square className="w-3 h-3 fill-current" />
-                <span>Stop Router</span>
-              </>
+            {/* Primary Start/Stop Action */}
+            {isExternalRunning ? (
+              <button
+                onClick={() => onSelectTab("monitor")}
+                title="Router is running externally — open Monitor to inspect or terminate process"
+                className="flex items-center gap-1 px-2.5 py-1.5 border-l border-[#222c3e] bg-[#18202e] hover:bg-[#222c3f] text-xs font-medium text-[#cfd8e8] transition-colors cursor-pointer"
+              >
+                <ExternalLink className="w-3 h-3 text-sky-400" />
+                <span>Monitor</span>
+              </button>
             ) : (
-              <>
-                <Play className="w-3 h-3 fill-current" />
-                <span>Start Router</span>
-              </>
+              <button
+                onClick={onToggleRouter}
+                disabled={routerBusy}
+                className={`flex items-center gap-1.5 px-3 py-1.5 border-l border-[#222c3e] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 ${
+                  routerStatus.running
+                    ? "bg-[#1a2230] hover:bg-rose-500/20 hover:text-rose-200 text-[#d5deed]"
+                    : "bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14]"
+                }`}
+                title={
+                  routerStatus.running
+                    ? "Stop llama-swap router"
+                    : "Start llama-swap router"
+                }
+              >
+                {routerStatus.running ? (
+                  <>
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <span>{routerBusy ? "Stopping..." : "Stop"}</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    <span>{routerBusy ? "Starting..." : "Start"}</span>
+                  </>
+                )}
+              </button>
             )}
-          </button>
+          </div>
         )}
-
-        {/* Logs Shortcut */}
-        <button
-          onClick={() => onSelectTab("monitor")}
-          className={`p-1.5 rounded-lg border transition-colors cursor-pointer ${
-            activeTab === "monitor"
-              ? "bg-[#261e12] border-[#f5a623]/30 text-[#f5b038]"
-              : "bg-[#141a24] border-[#222c3e] text-[#8e98ad] hover:text-[#e6ecf5] hover:bg-[#1a2230]"
-          }`}
-          title="Router & Backend Logs"
-        >
-          <Terminal className="w-3.5 h-3.5" />
-        </button>
 
         {/* Downloads Popover Trigger */}
-        <div className="relative">
+        <div ref={downloadsRef} className="relative">
           <button
             onClick={() => setShowDownloads((v) => !v)}
             className={`relative p-1.5 rounded-lg border transition-colors cursor-pointer ${
-              activeCount > 0
+              activeCount > 0 || showDownloads
                 ? "bg-[#261e12] border-[#f5a623]/40 text-[#f5b038]"
                 : "bg-[#141a24] border-[#222c3e] text-[#8e98ad] hover:text-[#e6ecf5] hover:bg-[#1a2230]"
             }`}
@@ -255,18 +408,31 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
 
           {showDownloads && (
-            <div className="absolute right-0 mt-2 w-80 bg-[#121721] border border-[#242e40] rounded-xl shadow-2xl p-3 z-50">
+            <div className="absolute right-0 mt-2 w-88 bg-[#121721] border border-[#242e40] rounded-xl shadow-2xl p-3 z-50">
               <div className="flex items-center justify-between mb-2">
                 <span className="text-xs font-semibold text-[#f3f6fb]">
                   Downloads
                 </span>
-                <button
-                  onClick={() => setShowDownloads(false)}
-                  className="text-[#808ba0] hover:text-[#f3f6fb] cursor-pointer"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+                <div className="flex items-center gap-2">
+                  {finishedCount > 0 && (
+                    <button
+                      onClick={onClearFinishedDownloads}
+                      className="inline-flex items-center gap-1 text-[11px] text-[#808ba0] hover:text-[#e6ecf5] cursor-pointer"
+                      title="Clear finished downloads"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>Clear</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => setShowDownloads(false)}
+                    className="text-[#808ba0] hover:text-[#f3f6fb] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
+
               {downloadList.length === 0 ? (
                 <p className="text-xs text-[#6c778c] py-4 text-center">
                   No recent downloads.
@@ -281,6 +447,8 @@ export const TopBar: React.FC<TopBarProps> = ({
                             Math.round((dl.downloadedBytes / dl.totalBytes) * 100)
                           )
                         : 0;
+                    const speed = formatSpeed(dl.speedBps);
+                    const eta = formatEta(dl.etaSecs);
                     return (
                       <div
                         key={dl.id}
@@ -315,13 +483,15 @@ export const TopBar: React.FC<TopBarProps> = ({
                             }}
                           />
                         </div>
-                        <div className="mt-1 flex items-center justify-between text-[11px] text-[#808ba0]">
-                          <span className="capitalize">
+                        <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-[#808ba0]">
+                          <span className="capitalize truncate">
                             {dl.status === "extracting"
-                              ? "Extracting archive..."
-                              : dl.status}
+                              ? `Extracting… ${pct}%`
+                              : dl.status === "downloading" && speed
+                                ? `${speed}${eta ? ` · ${eta}` : ""}`
+                                : dl.status}
                           </span>
-                          <span>
+                          <span className="font-mono shrink-0">
                             {dl.totalBytes > 0
                               ? `${formatBytes(dl.downloadedBytes)} / ${formatBytes(dl.totalBytes)}`
                               : formatBytes(dl.downloadedBytes)}

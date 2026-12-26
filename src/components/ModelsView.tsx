@@ -1,47 +1,56 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   Box,
   Download,
-  ExternalLink,
-  FolderOpen,
   Globe,
+  HardDrive,
   Heart,
-  Image as ImageIcon,
-  Layers,
-  MessageSquare,
-  Mic,
+  Lock,
   Play,
   RefreshCw,
   Search,
-  Sparkles,
   Square,
   Star,
-  Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { type Options } from "../lib/advisor/browser";
+import { estimateModelMemory, LLM_FLAG_BACKENDS } from "../lib/advisor/memory";
+import { assessModelForHardware } from "../lib/modelAdvisor";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { Select } from "./Select";
+import { DiscoverModelDetail } from "./models/DiscoverModelDetail";
+import {
+  buildFormFromModel,
+  computeGpuLayersAndFit,
+  isModelFormDirty,
+  LocalModelDetail,
+  type DetailTab,
+  type LocalModelFormState,
+} from "./models/LocalModelDetail";
+import { FIT_DOT_CLASSES, getFitAssessment } from "./models/modelUtils";
 import {
   formatBytes,
   formatCount,
   type BackendsPayload,
-  type DownloadProgressEvent,
+  type ConcurrencyMode,
   type HfModelDetail,
   type HfModelSummary,
   type LocalModel,
   type ModelOverride,
   type RouterStatus,
   type SystemSnapshot,
+  type TrackedDownload,
 } from "../types";
 
 interface ModelsViewProps {
+  isActive?: boolean;
   localModels: LocalModel[];
   backends: BackendsPayload | null;
   routerStatus: RouterStatus | null;
   system: SystemSnapshot | null;
-  downloads: Record<string, DownloadProgressEvent>;
+  downloads: Record<string, TrackedDownload>;
+  concurrencyMode: ConcurrencyMode;
   searchFocusTick: number;
   onRefreshModels: () => void;
   onSaveOverride: (ov: ModelOverride) => Promise<void>;
@@ -51,24 +60,48 @@ interface ModelsViewProps {
   onDownloadHfFile: (
     repoId: string,
     filename: string,
-    expectedSize: number
+    expectedSize: number,
+    propagate?: boolean,
   ) => Promise<void>;
   onCancelDownload: (id: string) => void;
   onOpenFolder: (path: string) => void;
   onGoToBackends: () => void;
+  onGoToSettings?: () => void;
+  onChatWithModel?: (modelId: string) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }
 
-type ScopeFilter = "all" | "downloaded" | "running" | "favorites";
-type TaskFilter = "all" | "chat" | "audio" | "image" | "embed" | "vision";
+type ViewMode = "library" | "discover";
+type TaskFilter = "all" | "chat" | "vision" | "audio" | "image" | "embed";
 type HfFormatFilter = "gguf" | "whisper" | "onnx" | "all";
-type DetailTab = "config" | "details" | "yaml";
+type LocalSort = "name" | "size-desc" | "size-asc";
+type HfSort = "downloads" | "likes" | "lastModified";
+
+const EMPTY_FORM: LocalModelFormState = {
+  formBackend: "llama.cpp",
+  formVariant: "",
+  slots: "",
+  profile: "chat",
+  formCtx: "",
+  formGpuOffloadMode: "auto-fit",
+  formGpuLayers: "",
+  formKvCache: "",
+  formMmproj: "__auto__",
+  formTtl: "",
+  formConcurrency: "auto",
+  formPreloadOnStart: false,
+  formExtraArgs: "",
+  formCustomCmd: "",
+};
 
 export const ModelsView: React.FC<ModelsViewProps> = ({
+  isActive = true,
   localModels,
   backends,
   routerStatus,
   system,
   downloads,
+  concurrencyMode,
   searchFocusTick,
   onRefreshModels,
   onSaveOverride,
@@ -79,38 +112,68 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   onCancelDownload,
   onOpenFolder,
   onGoToBackends,
+  onGoToSettings,
+  onChatWithModel,
+  onDirtyChange,
 }) => {
   const searchInputRef = useRef<HTMLInputElement>(null);
 
-  const [scope, setScope] = useState<ScopeFilter>("all");
+  const [mode, setMode] = useState<ViewMode>("library");
   const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
   const [backendFilter, setBackendFilter] = useState<string>("all");
-  const [showHuggingFace, setShowHuggingFace] = useState(true);
   const [hfFormat, setHfFormat] = useState<HfFormatFilter>("gguf");
-  const [query, setQuery] = useState("");
-  const [sortBy, setSortBy] = useState<"name" | "size" | "downloads">("name");
+  const [localQuery, setLocalQuery] = useState("");
+  const [hfQuery, setHfQuery] = useState("");
+  const [localSort, setLocalSort] = useState<LocalSort>("name");
+  const [hfSort, setHfSort] = useState<HfSort>("downloads");
+  const [hfLimit, setHfLimit] = useState<number>(24);
+
+  const [browserOptions, setBrowserOptions] = useState<Options>({
+    preference: "Balanced",
+    ctx: 8192,
+    vision: false,
+  });
+
+  useEffect(() => {
+    if (mode !== "discover") return;
+    try {
+      const calibration = JSON.parse(
+        localStorage.getItem("tonic-browser-calibration") ?? "null",
+      );
+      if (calibration?.factor >= 0.35 && calibration.factor <= 1.5) {
+        setBrowserOptions((o) => ({ ...o, calibration }));
+      }
+    } catch {
+      /* Ignore unavailable browser storage. */
+    }
+  }, [mode]);
 
   const [hfResults, setHfResults] = useState<HfModelSummary[]>([]);
   const [hfLoading, setHfLoading] = useState(false);
   const [hfError, setHfError] = useState<string | null>(null);
+  const [hfSearchRetryTick, setHfSearchRetryTick] = useState(0);
 
   const [selectedLocalId, setSelectedLocalId] = useState<string | null>(null);
   const [selectedHfRepoId, setSelectedHfRepoId] = useState<string | null>(null);
-  const [hfDetail, setHfDetail] = useState<HfModelDetail | null>(null);
+  const [hfDetailCache, setHfDetailCache] = useState<
+    Record<string, HfModelDetail>
+  >({});
   const [hfDetailLoading, setHfDetailLoading] = useState(false);
+  const [hfDetailError, setHfDetailError] = useState<string | null>(null);
+  const [hfDetailReloadTick, setHfDetailReloadTick] = useState(0);
 
   const [detailTab, setDetailTab] = useState<DetailTab>("config");
   const [yamlPreview, setYamlPreview] = useState<string>("");
-  const [actionBusy, setActionBusy] = useState(false);
+  const [busyModelIds, setBusyModelIds] = useState<Set<string>>(new Set());
 
-  // Form state for selected local model
-  const [formBackend, setFormBackend] = useState("llama.cpp");
-  const [formVariant, setFormVariant] = useState("");
-  const [formCtx, setFormCtx] = useState("");
-  const [formGpuLayers, setFormGpuLayers] = useState("99");
-  const [formTtl, setFormTtl] = useState("");
-  const [formExtraArgs, setFormExtraArgs] = useState("");
-  const [formCustomCmd, setFormCustomCmd] = useState("");
+  // Confirmations
+  const [deleteTarget, setDeleteTarget] = useState<LocalModel | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<(() => void) | null>(null);
+
+  // Selected local model form state
+  const [form, setForm] = useState<LocalModelFormState>(EMPTY_FORM);
+  const [savingConfig, setSavingConfig] = useState(false);
 
   useEffect(() => {
     if (searchFocusTick > 0) {
@@ -118,88 +181,136 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     }
   }, [searchFocusTick]);
 
-  // Auto-select first local model if nothing selected
-  useEffect(() => {
-    if (!selectedLocalId && !selectedHfRepoId && localModels.length > 0) {
-      setSelectedLocalId(localModels[0].id);
-    }
-  }, [localModels, selectedLocalId, selectedHfRepoId]);
-
   const runningSet = useMemo(
-    () => new Set(routerStatus?.runningModels ?? []),
-    [routerStatus]
+    () =>
+      new Set(
+        routerStatus?.runningModelStates
+          ?.filter((m) => m.state === "ready")
+          .map((m) => m.id) ??
+          routerStatus?.runningModels ??
+          [],
+      ),
+    [routerStatus],
   );
 
-  // Sync form when selected local model changes
   const selectedLocal = useMemo(
     () => localModels.find((m) => m.id === selectedLocalId) ?? null,
-    [localModels, selectedLocalId]
+    [localModels, selectedLocalId],
   );
 
-  useEffect(() => {
-    if (!selectedLocal) return;
-    setFormBackend(selectedLocal.backendId);
-    setFormVariant(selectedLocal.variantId ?? "");
-    setFormCtx(selectedLocal.ctxSize ? String(selectedLocal.ctxSize) : "");
-    setFormGpuLayers(
-      selectedLocal.gpuLayers !== null && selectedLocal.gpuLayers !== undefined
-        ? String(selectedLocal.gpuLayers)
-        : "99"
-    );
-    setFormTtl(selectedLocal.ttlSecs ? String(selectedLocal.ttlSecs) : "");
-    setFormExtraArgs(selectedLocal.extraArgs ?? "");
-    setFormCustomCmd(selectedLocal.customCmd ?? "");
-  }, [selectedLocal]);
+  const resetFormFromModel = useCallback((m: LocalModel) => {
+    setForm(buildFormFromModel(m));
+  }, []);
+
+  const isConfigDirty = useMemo(
+    () => isModelFormDirty(selectedLocal, form),
+    [selectedLocal, form],
+  );
+
+  const isConfigDirtyRef = useRef(false);
+  isConfigDirtyRef.current = isConfigDirty;
+  const lastSyncedModelIdRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (detailTab === "yaml") {
-      api
-        .getGeneratedConfigYaml()
-        .then(setYamlPreview)
-        .catch(() => setYamlPreview("# Failed to load config preview"));
-    }
-  }, [detailTab, localModels, selectedLocalId]);
-
-  // Live Hugging Face search (debounced)
-  useEffect(() => {
-    if (!showHuggingFace || scope === "downloaded" || scope === "running" || scope === "favorites") {
+    if (!selectedLocal) {
+      lastSyncedModelIdRef.current = null;
       return;
     }
+    if (
+      lastSyncedModelIdRef.current !== selectedLocal.id ||
+      !isConfigDirtyRef.current
+    ) {
+      lastSyncedModelIdRef.current = selectedLocal.id;
+      resetFormFromModel(selectedLocal);
+    }
+  }, [selectedLocal, resetFormFromModel]);
+
+  useEffect(() => {
+    onDirtyChange?.(isConfigDirty);
+  }, [isConfigDirty, onDirtyChange]);
+
+  const guardUnsaved = useCallback(
+    (action: () => void) => {
+      if (mode === "library" && isConfigDirty) {
+        setPendingAction(() => action);
+      } else {
+        action();
+      }
+    },
+    [mode, isConfigDirty],
+  );
+
+  // Load per-model YAML preview when on YAML tab
+  useEffect(() => {
+    if (detailTab === "yaml" && selectedLocal) {
+      api
+        .getModelConfigYaml(selectedLocal.id)
+        .then(setYamlPreview)
+        .catch(() => setYamlPreview("# Failed to load model config preview"));
+    }
+  }, [detailTab, selectedLocal, localModels, concurrencyMode]);
+
+  // Reset pagination when Discover search parameters change
+  useEffect(() => {
+    setHfLimit(24);
+  }, [hfQuery, hfFormat, hfSort, taskFilter]);
+
+  // Live Hugging Face search (runs only in Discover mode)
+  useEffect(() => {
+    if (mode !== "discover") return;
+    let cancelled = false;
     const timer = setTimeout(async () => {
       setHfLoading(true);
       setHfError(null);
       try {
         const res = await api.searchHuggingFace(
-          query,
+          hfQuery,
           hfFormat,
-          sortBy === "downloads" ? "downloads" : "downloads",
-          24
+          hfSort,
+          hfLimit,
+          taskFilter,
         );
-        setHfResults(res);
+        if (!cancelled) setHfResults(res);
       } catch (err) {
-        setHfError(String(err));
+        if (!cancelled) setHfError(String(err));
       } finally {
-        setHfLoading(false);
+        if (!cancelled) setHfLoading(false);
       }
-    }, 320);
-    return () => clearTimeout(timer);
-  }, [query, hfFormat, showHuggingFace, scope, sortBy]);
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [mode, hfQuery, hfFormat, hfSort, hfLimit, taskFilter, hfSearchRetryTick]);
 
-  // Fetch HF repo detail when selected
+  // Fetch selected HF repo detail (with cache + explicit error state + retry)
+  const hfDetailCacheRef = useRef(hfDetailCache);
+  hfDetailCacheRef.current = hfDetailCache;
+
   useEffect(() => {
     if (!selectedHfRepoId) {
-      setHfDetail(null);
+      setHfDetailError(null);
+      setHfDetailLoading(false);
+      return;
+    }
+    const cached = hfDetailCacheRef.current[selectedHfRepoId];
+    if (cached && hfDetailReloadTick === 0) {
+      setHfDetailError(null);
+      setHfDetailLoading(false);
       return;
     }
     let cancelled = false;
     setHfDetailLoading(true);
+    setHfDetailError(null);
     api
       .getHfModelDetail(selectedHfRepoId)
       .then((d) => {
-        if (!cancelled) setHfDetail(d);
+        if (!cancelled) {
+          setHfDetailCache((prev) => ({ ...prev, [d.id]: d }));
+        }
       })
-      .catch(() => {
-        if (!cancelled) setHfDetail(null);
+      .catch((err) => {
+        if (!cancelled) setHfDetailError(String(err));
       })
       .finally(() => {
         if (!cancelled) setHfDetailLoading(false);
@@ -207,43 +318,105 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [selectedHfRepoId]);
+  }, [selectedHfRepoId, hfDetailReloadTick]);
 
+  // Local list: automatically pins Running first, then Favorites, then user sort
   const filteredLocal = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = localQuery.trim().toLowerCase();
     return localModels
       .filter((m) => {
-        if (scope === "running" && !runningSet.has(m.id)) return false;
-        if (scope === "favorites" && !m.favorite) return false;
-        if (taskFilter !== "all" && m.task !== taskFilter) return false;
-        if (backendFilter !== "all" && m.backendId !== backendFilter)
+        if (
+          taskFilter !== "all" &&
+          !(taskFilter === "chat"
+            ? m.task === "chat" || m.task === "vision"
+            : m.task === taskFilter)
+        ) {
           return false;
+        }
+        if (backendFilter !== "all" && m.backendId !== backendFilter) {
+          return false;
+        }
         if (
           q &&
           !m.name.toLowerCase().includes(q) &&
-          !m.backendId.toLowerCase().includes(q)
-        )
+          !m.backendId.toLowerCase().includes(q) &&
+          !(m.quantization?.toLowerCase().includes(q) ?? false)
+        ) {
           return false;
+        }
         return true;
       })
       .sort((a, b) => {
         const aRun = runningSet.has(a.id) ? 1 : 0;
         const bRun = runningSet.has(b.id) ? 1 : 0;
         if (aRun !== bRun) return bRun - aRun;
-        if (sortBy === "size") return b.sizeBytes - a.sizeBytes;
+        const aFav = a.favorite ? 1 : 0;
+        const bFav = b.favorite ? 1 : 0;
+        if (aFav !== bFav) return bFav - aFav;
+        if (localSort === "size-desc") return b.sizeBytes - a.sizeBytes;
+        if (localSort === "size-asc") return a.sizeBytes - b.sizeBytes;
         return a.name.localeCompare(b.name);
       });
-  }, [localModels, scope, taskFilter, backendFilter, query, sortBy, runningSet]);
+  }, [localModels, taskFilter, backendFilter, localQuery, localSort, runningSet]);
+
+  const localListSections = useMemo(() => {
+    const running: LocalModel[] = [];
+    const favorites: LocalModel[] = [];
+    const rest: LocalModel[] = [];
+    for (const m of filteredLocal) {
+      if (runningSet.has(m.id)) running.push(m);
+      else if (m.favorite) favorites.push(m);
+      else rest.push(m);
+    }
+    const showHeaders = running.length > 0 || favorites.length > 0;
+    const sections: { label: string | null; items: LocalModel[] }[] = [];
+    if (running.length > 0) {
+      sections.push({ label: `Running · ${running.length}`, items: running });
+    }
+    if (favorites.length > 0) {
+      sections.push({
+        label: `Favorites · ${favorites.length}`,
+        items: favorites,
+      });
+    }
+    if (rest.length > 0) {
+      sections.push({
+        label: showHeaders ? `Models · ${rest.length}` : null,
+        items: rest,
+      });
+    }
+    return sections;
+  }, [filteredLocal, runningSet]);
+
+  // Auto-select first visible local model when none is selected
+  useEffect(() => {
+    if (mode === "library" && !selectedLocalId && filteredLocal.length > 0) {
+      setSelectedLocalId(filteredLocal[0].id);
+    }
+  }, [mode, filteredLocal, selectedLocalId]);
+
+  const localByFilename = useMemo(() => {
+    const map = new Map<string, LocalModel>();
+    for (const m of localModels) {
+      const leaf = m.filePath.split(/[\\/]/).pop()?.toLowerCase();
+      if (leaf) map.set(leaf, m);
+    }
+    return map;
+  }, [localModels]);
 
   const filteredHf = useMemo(() => {
-    if (!showHuggingFace || scope !== "all") return [];
     return hfResults.filter((m) => {
-      if (taskFilter !== "all" && m.inferredTask !== taskFilter) return false;
-      if (backendFilter !== "all" && m.inferredBackend !== backendFilter)
+      if (
+        taskFilter !== "all" &&
+        !(taskFilter === "chat"
+          ? m.inferredTask === "chat" || m.inferredTask === "vision"
+          : m.inferredTask === taskFilter)
+      ) {
         return false;
+      }
       return true;
     });
-  }, [hfResults, showHuggingFace, scope, taskFilter, backendFilter]);
+  }, [hfResults, taskFilter]);
 
   const backendCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -252,6 +425,27 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     }
     return counts;
   }, [localModels]);
+
+  const dynamicBackendFilters = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of backends?.catalog ?? []) {
+      if (c.category === "router") continue;
+      if (backendCounts[c.id]) map.set(c.id, c.name);
+    }
+    for (const cb of backends?.custom ?? []) {
+      if (backendCounts[cb.id]) map.set(cb.id, cb.name);
+    }
+    for (const m of localModels) {
+      if (!map.has(m.backendId)) map.set(m.backendId, m.backendId);
+    }
+    return [
+      { value: "all", label: "All backends" },
+      ...Array.from(map.entries()).map(([id, label]) => ({
+        value: id,
+        label: `${label} (${backendCounts[id] ?? 0})`,
+      })),
+    ];
+  }, [backends, localModels, backendCounts]);
 
   const availableBackendOptions = useMemo(() => {
     const list: { id: string; name: string; variants: string[] }[] = [];
@@ -269,23 +463,108 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     return list;
   }, [backends]);
 
-  const selectedBackendVariants =
-    availableBackendOptions.find((b) => b.id === formBackend)?.variants ?? [];
+  const localRepoMatches = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of localModels) {
+      set.add(m.filePath.replace(/\\/g, "/").toLowerCase());
+    }
+    return set;
+  }, [localModels]);
+
+  const isRepoPartiallyLocal = (repoId: string) => {
+    const safe = repoId.replace("/", "__").toLowerCase();
+    for (const p of localRepoMatches) {
+      if (p.includes(`/${safe}/`)) return true;
+    }
+    return false;
+  };
+
+  // Precompute lightweight local row fit dot for visual scanning
+  const localFitById = useMemo(() => {
+    const map = new Map<
+      string,
+      { label: string; tone: "emerald" | "amber" | "sky" | "rose" }
+    >();
+    if (!system) return map;
+    for (const m of localModels) {
+      const mem = estimateModelMemory(m);
+      const fit = LLM_FLAG_BACKENDS.has(m.backendId)
+        ? assessModelForHardware({
+            cpuOnly: m.gpuLayers === 0 || m.variantId === "cpu",
+            sizeBytes: m.sizeBytes,
+            totalMemoryBytes: mem.totalBytes,
+            quantization: m.quantization,
+            ggufMeta: m.ggufMeta,
+            mmprojBytes: mem.mmprojBytes,
+            system,
+          })
+        : getFitAssessment(m.sizeBytes, system, 0, {
+            precomputedTotalBytes: mem.totalBytes,
+          });
+      if (fit) map.set(m.id, { label: fit.label, tone: fit.tone });
+    }
+    return map;
+  }, [localModels, system]);
+
+  const runModelAction = async (
+    modelId: string,
+    fn: (id: string) => Promise<void>,
+  ) => {
+    setBusyModelIds((prev) => new Set(prev).add(modelId));
+    try {
+      await fn(modelId);
+    } finally {
+      setBusyModelIds((prev) => {
+        const next = new Set(prev);
+        next.delete(modelId);
+        return next;
+      });
+    }
+  };
 
   const handleSaveConfig = async () => {
     if (!selectedLocal) return;
-    await onSaveOverride({
-      id: selectedLocal.id,
-      favorite: selectedLocal.favorite,
-      backendId: formBackend || null,
-      variantId: formVariant || null,
-      ctxSize: formCtx ? Number(formCtx) : null,
-      gpuLayers: formGpuLayers !== "" ? Number(formGpuLayers) : null,
-      extraArgs: formExtraArgs,
-      ttlSecs: formTtl ? Number(formTtl) : null,
-      customCmd: formCustomCmd.trim() ? formCustomCmd.trim() : null,
-      task: selectedLocal.task,
-    });
+    setSavingConfig(true);
+    try {
+      const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
+      const { gpuLayers, gpuFitMode } = computeGpuLayersAndFit(
+        form.formGpuOffloadMode,
+        form.formGpuLayers,
+      );
+      const mmprojOverride =
+        !supportsLlmFlags || form.formMmproj === "__auto__"
+          ? null
+          : form.formMmproj === "__disabled__"
+            ? ""
+            : form.formMmproj;
+      await onSaveOverride({
+        id: selectedLocal.id,
+        favorite: selectedLocal.favorite,
+        backendId: form.formBackend || null,
+        variantId: form.formVariant || null,
+        parallelSlots:
+          supportsLlmFlags && form.slots ? Number(form.slots) : null,
+        ctxSize: supportsLlmFlags && form.formCtx ? Number(form.formCtx) : null,
+        gpuLayers: supportsLlmFlags ? gpuLayers : null,
+        gpuFitMode: supportsLlmFlags ? gpuFitMode : null,
+        kvCachePreset:
+          supportsLlmFlags && form.formKvCache ? form.formKvCache : null,
+        mmprojPath: mmprojOverride,
+        extraArgs: form.formExtraArgs,
+        ttlSecs:
+          form.formTtl.trim() !== ""
+            ? Math.max(0, Math.floor(Number(form.formTtl)))
+            : null,
+        customCmd: form.formCustomCmd.trim() ? form.formCustomCmd.trim() : null,
+        task: selectedLocal.task,
+        concurrency:
+          form.formConcurrency === "auto" ? null : form.formConcurrency,
+        preloadOnStart: form.formPreloadOnStart,
+      });
+      lastSyncedModelIdRef.current = null;
+    } finally {
+      setSavingConfig(false);
+    }
   };
 
   const handleToggleFavorite = async (m: LocalModel) => {
@@ -294,203 +573,598 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       favorite: !m.favorite,
       backendId: m.backendId,
       variantId: m.variantId,
+      parallelSlots: m.parallelSlots,
       ctxSize: m.ctxSize,
       gpuLayers: m.gpuLayers,
+      gpuFitMode: m.gpuFitMode,
+      kvCachePreset: m.kvCachePreset,
+      mmprojPath: m.mmprojPath,
       extraArgs: m.extraArgs,
       ttlSecs: m.ttlSecs,
       customCmd: m.customCmd,
       task: m.task,
+      concurrency: m.concurrency === "auto" ? null : m.concurrency,
+      preloadOnStart: Boolean(m.preloadOnStart),
     });
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleteBusy(true);
+    try {
+      const idx = filteredLocal.findIndex((m) => m.id === deleteTarget.id);
+      const nextFallback =
+        filteredLocal[idx + 1]?.id ?? filteredLocal[idx - 1]?.id ?? null;
+      await onDeleteModel(deleteTarget.id, deleteTarget.filePath);
+      if (selectedLocalId === deleteTarget.id) {
+        setSelectedLocalId(nextFallback);
+      }
+      setDeleteTarget(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const handleOpenInstalledFromDiscover = (model: LocalModel) => {
+    setTaskFilter("all");
+    setBackendFilter("all");
+    setLocalQuery("");
+    setSelectedLocalId(model.id);
+    setMode("library");
+  };
+
+  const hasActiveLocalFilters =
+    taskFilter !== "all" ||
+    backendFilter !== "all" ||
+    localQuery.trim() !== "";
+
+  const hasActiveDiscoverFilters =
+    hfFormat !== "gguf" || taskFilter !== "all" || hfQuery.trim() !== "";
+
+  const clearLocalFilters = () => {
+    setTaskFilter("all");
+    setBackendFilter("all");
+    setLocalQuery("");
+  };
+
+  const clearDiscoverFilters = () => {
+    setHfFormat("gguf");
+    setTaskFilter("all");
+    setHfQuery("");
+  };
+
+  // Keyboard navigation (ArrowUp / ArrowDown) in the active list
+  const handleListKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    if (mode === "library" && filteredLocal.length > 0) {
+      e.preventDefault();
+      const idx = filteredLocal.findIndex((m) => m.id === selectedLocalId);
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? (idx + 1) % filteredLocal.length
+          : (idx - 1 + filteredLocal.length) % filteredLocal.length;
+      const targetId = filteredLocal[nextIdx].id;
+      guardUnsaved(() => setSelectedLocalId(targetId));
+    } else if (mode === "discover" && filteredHf.length > 0) {
+      e.preventDefault();
+      const idx = filteredHf.findIndex((m) => m.id === selectedHfRepoId);
+      const nextIdx =
+        e.key === "ArrowDown"
+          ? (idx + 1) % filteredHf.length
+          : (idx - 1 + filteredHf.length) % filteredHf.length;
+      setSelectedHfRepoId(filteredHf[nextIdx].id);
+      setHfDetailReloadTick(0);
+    }
   };
 
   const storagePct =
     system && system.storage.totalBytes > 0
       ? Math.min(
           100,
-          Math.round((system.storage.usedBytes / system.storage.totalBytes) * 100)
+          Math.round(
+            (system.storage.usedBytes / system.storage.totalBytes) * 100,
+          ),
         )
       : 0;
 
-  return (
-    <div className="flex h-full min-h-0">
-      {/* Left Sidebar */}
-      <aside className="w-56 shrink-0 bg-[#0f131b] border-r border-[#1c2332] p-3.5 flex flex-col justify-between overflow-y-auto">
-        <div className="space-y-5">
-          {/* Top Scope Filters */}
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
-              Filters
+  const selectedHfDetail = selectedHfRepoId
+    ? (hfDetailCache[selectedHfRepoId] ?? null)
+    : null;
+
+  const renderLocalRow = (m: LocalModel) => {
+    const isRunning = runningSet.has(m.id);
+    const isSelected = selectedLocalId === m.id;
+    const isBusy = busyModelIds.has(m.id);
+    const fitHint = localFitById.get(m.id);
+    const hasDraft = isSelected && isConfigDirty;
+    return (
+      <div
+        key={m.id}
+        role="button"
+        tabIndex={0}
+        onClick={() => guardUnsaved(() => setSelectedLocalId(m.id))}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            guardUnsaved(() => setSelectedLocalId(m.id));
+          }
+        }}
+        className={`group w-full text-left px-3 py-2.5 rounded-xl transition-colors cursor-pointer border ${
+          isSelected
+            ? "bg-[#162033] border-[#33486b]"
+            : "bg-transparent hover:bg-[#131a27] border-transparent"
+        }`}
+      >
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="text-xs font-medium text-[#f3f6fb] flex items-center gap-1.5 min-w-0">
+              {m.favorite && (
+                <Star className="w-3 h-3 text-[#f5a623] fill-[#f5a623] shrink-0" />
+              )}
+              <span className="truncate">{m.name}</span>
+              {hasDraft && (
+                <span
+                  className="w-1.5 h-1.5 rounded-full bg-[#f5a623] shrink-0"
+                  title="Unsaved draft edits"
+                />
+              )}
             </div>
-            <div className="space-y-0.5">
-              {(
-                [
-                  {
-                    id: "all",
-                    label: "All Models",
-                    count: localModels.length + filteredHf.length,
-                  },
-                  {
-                    id: "downloaded",
-                    label: "Downloaded",
-                    count: localModels.length,
-                  },
-                  {
-                    id: "running",
-                    label: "Running",
-                    count: runningSet.size,
-                  },
-                  {
-                    id: "favorites",
-                    label: "Favorites",
-                    count: localModels.filter((m) => m.favorite).length,
-                  },
-                ] as { id: ScopeFilter; label: string; count: number }[]
-              ).map((item) => {
-                const active = scope === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    onClick={() => setScope(item.id)}
-                    className={`w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                      active
-                        ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30"
-                        : "text-[#9aa4b8] hover:bg-[#161d29] border border-transparent"
-                    }`}
-                  >
-                    <span>{item.label}</span>
-                    <span className="text-[11px] font-mono text-[#687389]">
-                      {item.count}
-                    </span>
-                  </button>
-                );
-              })}
+
+            <div className="flex items-center flex-wrap gap-x-2 gap-y-1 mt-1 text-[11px] text-[#7c879c]">
+              {isRunning && (
+                <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  Running
+                </span>
+              )}
+              <span className="font-mono">{formatBytes(m.sizeBytes)}</span>
+              {m.quantization && (
+                <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[#1a2232] text-[#a5b0c4]">
+                  {m.quantization}
+                </span>
+              )}
+              {fitHint && (
+                <span
+                  title={`Estimated: ${fitHint.label}`}
+                  className="inline-flex items-center"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${FIT_DOT_CLASSES[fitHint.tone]}`}
+                  />
+                </span>
+              )}
+              {m.ggufMeta?.expertCount && m.ggufMeta.expertCount > 1 && (
+                <span className="font-mono text-[10px] text-cyan-300/90">
+                  MoE
+                </span>
+              )}
+              {m.preloadOnStart && (
+                <span className="text-[10px] text-[#f5b038]">Preload</span>
+              )}
+              {!m.routable && (
+                <span
+                  className="text-[10px] text-amber-300/90"
+                  title={
+                    m.hasInstalledBackend
+                      ? "Backend is library/CLI only unless a Custom Command is configured"
+                      : "Backend not installed"
+                  }
+                >
+                  {m.hasInstalledBackend ? "Not routable" : "No engine"}
+                </span>
+              )}
             </div>
           </div>
 
-          {/* Task Pills */}
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
-              Task
-            </div>
-            <div className="flex flex-wrap gap-1.5 px-1">
-              {(
-                [
-                  { id: "all", label: "All", icon: null },
-                  {
-                    id: "chat",
-                    label: "Chat",
-                    icon: <MessageSquare className="w-3 h-3" />,
-                  },
-                  {
-                    id: "audio",
-                    label: "Audio",
-                    icon: <Mic className="w-3 h-3" />,
-                  },
-                  {
-                    id: "image",
-                    label: "Image",
-                    icon: <ImageIcon className="w-3 h-3" />,
-                  },
-                  {
-                    id: "embed",
-                    label: "Embed",
-                    icon: <Layers className="w-3 h-3" />,
-                  },
-                  {
-                    id: "vision",
-                    label: "Vision",
-                    icon: <Sparkles className="w-3 h-3" />,
-                  },
-                ] as { id: TaskFilter; label: string; icon: React.ReactNode }[]
-              ).map((t) => {
-                const active = taskFilter === t.id;
-                return (
-                  <button
-                    key={t.id}
-                    onClick={() => setTaskFilter(t.id)}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
-                      active
-                        ? "bg-[#1d273b] text-[#f3f6fb] border border-[#384c70]"
-                        : "bg-[#141a24] text-[#848fa4] border border-[#1e2636] hover:text-[#e6ecf5]"
-                    }`}
-                  >
-                    {t.icon}
-                    <span>{t.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Backends Filter */}
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
-              Backends
-            </div>
-            <div className="flex flex-wrap gap-1.5 px-1">
-              {[
-                { id: "all", label: "Any" },
-                { id: "llama.cpp", label: "llama.cpp" },
-                { id: "ik_llama.cpp", label: "ik_llama" },
-                { id: "whisper.cpp", label: "Whisper" },
-                { id: "sherpa-onnx", label: "Sherpa" },
-                { id: "piper", label: "Piper" },
-                { id: "stable-diffusion.cpp", label: "SD.cpp" },
-                { id: "onnxruntime-genai", label: "ONNX" },
-              ].map((b) => {
-                const active = backendFilter === b.id;
-                return (
-                  <button
-                    key={b.id}
-                    onClick={() => setBackendFilter(b.id)}
-                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] transition-colors cursor-pointer ${
-                      active
-                        ? "bg-[#1d273b] text-[#f3f6fb] border border-[#384c70]"
-                        : "bg-[#141a24] text-[#848fa4] border border-[#1e2636] hover:text-[#e6ecf5]"
-                    }`}
-                  >
-                    <span>{b.label}</span>
-                    {b.id !== "all" && backendCounts[b.id] ? (
-                      <span className="text-[10px] text-[#657086]">
-                        {backendCounts[b.id]}
-                      </span>
-                    ) : null}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Online Catalog Toggle */}
-          <div>
-            <div className="text-[11px] font-semibold tracking-wider uppercase text-[#657086] mb-2 px-2">
-              Online Catalog
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowHuggingFace(!showHuggingFace)}
-              className="w-full flex items-center justify-between px-2 py-1 text-xs text-[#9aa4b8] hover:text-[#e6ecf5] cursor-pointer select-none"
-            >
-              <span>Hugging Face Hub</span>
-              <span
-                className={`w-8 h-4.5 rounded-full transition-colors p-0.5 flex items-center ${
-                  showHuggingFace ? "bg-[#f5a623]" : "bg-[#242d3e]"
+          <div className="flex flex-col items-end gap-1 shrink-0">
+            <span className="text-[10px] text-[#6e798f] font-mono">
+              {m.backendId}
+            </span>
+            {m.routable && (
+              <button
+                type="button"
+                disabled={isBusy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  runModelAction(m.id, isRunning ? onUnloadModel : onLoadModel);
+                }}
+                title={isRunning ? "Unload model" : "Load model"}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium transition-opacity cursor-pointer disabled:opacity-40 ${
+                  isRunning
+                    ? "opacity-80 group-hover:opacity-100 bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/25"
+                    : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100 bg-[#261e12] hover:bg-[#332716] text-[#f5b038] border border-[#f5a623]/30"
                 }`}
               >
-                <span
-                  className={`w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform ${
-                    showHuggingFace ? "translate-x-3.5" : "translate-x-0"
-                  }`}
-                />
-              </span>
-            </button>
+                {isRunning ? (
+                  <>
+                    <Square className="w-2.5 h-2.5 fill-current" />
+                    <span>{isBusy ? "…" : "Unload"}</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-2.5 h-2.5 fill-current" />
+                    <span>{isBusy ? "…" : "Load"}</span>
+                  </>
+                )}
+              </button>
+            )}
           </div>
         </div>
+      </div>
+    );
+  };
 
-        {/* Storage Footer */}
-        <div className="pt-4 mt-4 border-t border-[#1c2332] px-1">
-          <div className="flex items-center justify-between text-[11px] mb-1.5">
-            <span className="text-[#808ba0]">Storage</span>
+  return (
+    <div className="flex h-full min-h-0">
+      {/* Unified Left List & Filter Pane */}
+      <section className="w-[330px] lg:w-[375px] shrink-0 bg-[#0d1119] border-r border-[#1c2332] flex flex-col min-h-0">
+        {/* Top Controls Header */}
+        <div className="p-3.5 border-b border-[#1c2332] space-y-2.5">
+          {/* Full-width Symmetrical Library / Discover Switcher */}
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#131822] border border-[#1e2636]">
+            <button
+              type="button"
+              onClick={() => guardUnsaved(() => setMode("library"))}
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                mode === "library"
+                  ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30"
+                  : "text-[#8e98ad] hover:text-[#e6ecf5] border border-transparent"
+              }`}
+            >
+              <HardDrive className="w-3.5 h-3.5" />
+              <span>Library</span>
+              <span className="text-[10px] font-mono opacity-75">
+                {localModels.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => guardUnsaved(() => setMode("discover"))}
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                mode === "discover"
+                  ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30"
+                  : "text-[#8e98ad] hover:text-[#e6ecf5] border border-transparent"
+              }`}
+            >
+              <Globe className="w-3.5 h-3.5" />
+              <span>Discover</span>
+            </button>
+          </div>
+
+          {/* Search Input (inline spinner in Discover) */}
+          <div className="relative">
+            {mode === "discover" && hfLoading ? (
+              <RefreshCw
+                className="w-3.5 h-3.5 text-[#f5a623] animate-spin absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                aria-label="Searching Hugging Face"
+              />
+            ) : (
+              <Search className="w-3.5 h-3.5 text-[#687389] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            )}
+            <input
+              ref={searchInputRef}
+              value={mode === "library" ? localQuery : hfQuery}
+              onChange={(e) =>
+                mode === "library"
+                  ? setLocalQuery(e.target.value)
+                  : setHfQuery(e.target.value)
+              }
+              onKeyDown={handleListKeyDown}
+              placeholder={
+                mode === "library"
+                  ? "Filter local models…"
+                  : "Search Hugging Face (qwen, llama, whisper)…"
+              }
+              className="w-full pl-8 pr-14 py-2 rounded-lg bg-[#131822] border border-[#222c3e] text-xs text-[#e6ecf5] placeholder-[#657086] focus:outline-none focus:border-[#384c70]"
+            />
+            {(mode === "library" ? localQuery : hfQuery) ? (
+              <button
+                type="button"
+                onClick={() =>
+                  mode === "library" ? setLocalQuery("") : setHfQuery("")
+                }
+                aria-label="Clear search"
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#687389] hover:text-[#e6ecf5] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <kbd className="absolute right-2.5 top-1/2 -translate-y-1/2 px-1.5 py-0.5 rounded bg-[#18202e] border border-[#253044] text-[10px] font-mono text-[#6e798f] pointer-events-none">
+                Ctrl+K
+              </kbd>
+            )}
+          </div>
+
+          {/* Mode-Specific Compact Filter Row */}
+          {mode === "library" ? (
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5">
+                <Select
+                  size="sm"
+                  aria-label="Filter by task"
+                  className="flex-1 min-w-0"
+                  value={taskFilter}
+                  onChange={(val) => setTaskFilter(val as TaskFilter)}
+                  options={[
+                    { value: "all", label: "All tasks" },
+                    { value: "chat", label: "Chat" },
+                    { value: "vision", label: "Vision" },
+                    { value: "audio", label: "Audio" },
+                    { value: "image", label: "Image" },
+                    { value: "embed", label: "Embed" },
+                  ]}
+                />
+                {dynamicBackendFilters.length > 2 && (
+                  <Select
+                    size="sm"
+                    aria-label="Filter by backend"
+                    className="flex-1 min-w-0"
+                    value={backendFilter}
+                    onChange={setBackendFilter}
+                    options={dynamicBackendFilters}
+                  />
+                )}
+                <Select
+                  size="sm"
+                  align="right"
+                  aria-label="Sort local models"
+                  className="w-[112px] shrink-0"
+                  value={localSort}
+                  onChange={(val) => setLocalSort(val as LocalSort)}
+                  options={[
+                    { value: "name", label: "Name (A–Z)" },
+                    { value: "size-desc", label: "Largest" },
+                    { value: "size-asc", label: "Smallest" },
+                  ]}
+                />
+              </div>
+
+              {hasActiveLocalFilters && (
+                <div className="flex items-center justify-between text-[11px] text-[#737e94] pt-0.5">
+                  <span>
+                    Showing {filteredLocal.length} of {localModels.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearLocalFilters}
+                    className="text-[#f5b038] hover:underline cursor-pointer"
+                  >
+                    Clear filters
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {/* Format Pills (Defaults to runnable GGUF) */}
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: "gguf", label: "GGUF" },
+                    { id: "whisper", label: "Whisper" },
+                    { id: "onnx", label: "ONNX" },
+                    { id: "all", label: "All" },
+                  ] as { id: HfFormatFilter; label: string }[]
+                ).map((fmt) => {
+                  const active = hfFormat === fmt.id;
+                  return (
+                    <button
+                      key={fmt.id}
+                      type="button"
+                      onClick={() => setHfFormat(fmt.id)}
+                      className={`flex-1 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#1d273b] text-[#f3f6fb] border border-[#384c70]"
+                          : "bg-[#131822] text-[#848fa4] border border-[#1e2636] hover:text-[#e6ecf5]"
+                      }`}
+                    >
+                      {fmt.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Task + Sort Row */}
+              <div className="flex items-center gap-1.5">
+                <Select
+                  size="sm"
+                  aria-label="Filter Hub by task"
+                  className="flex-1 min-w-0"
+                  value={taskFilter}
+                  onChange={(val) => setTaskFilter(val as TaskFilter)}
+                  options={[
+                    { value: "all", label: "All tasks" },
+                    { value: "chat", label: "Chat" },
+                    { value: "vision", label: "Vision" },
+                    { value: "audio", label: "Audio" },
+                    { value: "image", label: "Image" },
+                    { value: "embed", label: "Embed" },
+                  ]}
+                />
+                <Select
+                  size="sm"
+                  align="right"
+                  aria-label="Sort Hub results"
+                  className="w-[144px] shrink-0"
+                  value={hfSort}
+                  onChange={(val) => setHfSort(val as HfSort)}
+                  options={[
+                    { value: "downloads", label: "Most Downloaded" },
+                    { value: "likes", label: "Most Liked" },
+                    { value: "lastModified", label: "Recently Updated" },
+                  ]}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Scrollable Model List */}
+        <div
+          className="flex-1 overflow-y-auto p-2.5"
+          tabIndex={0}
+          onKeyDown={handleListKeyDown}
+          aria-label={
+            mode === "library" ? "Local models list" : "Hugging Face results"
+          }
+        >
+          {mode === "library" ? (
+            filteredLocal.length === 0 ? (
+              <div className="px-4 py-6 rounded-xl bg-[#131822] border border-dashed border-[#242e40] text-center space-y-3">
+                <p className="text-xs text-[#8b95aa]">
+                  {localModels.length === 0
+                    ? "No local models found in your configured folders."
+                    : "No local models match the active filters."}
+                </p>
+                {localModels.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setMode("discover")}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-xs font-semibold cursor-pointer"
+                  >
+                    <Globe className="w-3.5 h-3.5" />
+                    <span>Browse Hugging Face Hub</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={clearLocalFilters}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#2a354d] text-xs text-[#e6ecf5] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Clear filters</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {localListSections.map((section, idx) => (
+                  <div key={section.label ?? `section-${idx}`} className="space-y-1">
+                    {section.label && (
+                      <div className="px-2 pt-0.5 text-[10px] font-semibold tracking-wider uppercase text-[#5e6980]">
+                        {section.label}
+                      </div>
+                    )}
+                    {section.items.map(renderLocalRow)}
+                  </div>
+                ))}
+              </div>
+            )
+          ) : hfError ? (
+            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300 space-y-2">
+              <p>{hfError}</p>
+              <button
+                type="button"
+                onClick={() => setHfSearchRetryTick((t) => t + 1)}
+                className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 text-[11px] font-medium cursor-pointer"
+              >
+                Retry search
+              </button>
+            </div>
+          ) : filteredHf.length === 0 && !hfLoading ? (
+            <div className="px-4 py-6 rounded-xl bg-[#131822] border border-dashed border-[#242e40] text-center space-y-3">
+              <p className="text-xs text-[#8b95aa]">
+                No matching repositories found on Hugging Face.
+              </p>
+              {hasActiveDiscoverFilters && (
+                <button
+                  type="button"
+                  onClick={clearDiscoverFilters}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#2a354d] text-xs text-[#e6ecf5] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>Reset filters</span>
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {filteredHf.map((m) => {
+                const isSelected = selectedHfRepoId === m.id;
+                const hasLocal = isRepoPartiallyLocal(m.id);
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedHfRepoId(m.id);
+                      setHfDetailReloadTick(0);
+                    }}
+                    className={`w-full text-left px-3 py-2.5 rounded-xl transition-colors cursor-pointer border ${
+                      isSelected
+                        ? "bg-[#162033] border-[#33486b]"
+                        : "bg-transparent hover:bg-[#131a27] border-transparent"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-xs font-medium text-[#e6ecf5] truncate flex items-center gap-1.5">
+                          <span className="truncate">{m.id}</span>
+                          {m.gated && (
+                            <span
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-amber-500/12 text-amber-300 border border-amber-500/25 text-[10px] shrink-0"
+                              title="Gated repository on Hugging Face — requires license acceptance and an HF token"
+                            >
+                              <Lock className="w-2.5 h-2.5" />
+                              <span>Gated</span>
+                            </span>
+                          )}
+                          {hasLocal && (
+                            <span className="px-1.5 py-0.2 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 text-[10px] shrink-0">
+                              Local
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2.5 mt-1 text-[11px] text-[#737e94]">
+                          <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                            <Download className="w-3 h-3" />
+                            {formatCount(m.downloads)}
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                            <Heart className="w-3 h-3" />
+                            {formatCount(m.likes)}
+                          </span>
+                        </div>
+                      </div>
+                      <span className="text-[10px] text-[#6e798f] shrink-0 font-mono">
+                        {m.inferredBackend}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+
+              {/* Load More Pagination */}
+              {!hfLoading && hfResults.length >= hfLimit && hfLimit < 96 && (
+                <div className="pt-2 pb-1">
+                  <button
+                    type="button"
+                    onClick={() => setHfLimit((prev) => Math.min(96, prev + 24))}
+                    className="w-full py-2 rounded-xl bg-[#131822] hover:bg-[#1a2232] border border-[#222c3e] text-xs font-medium text-[#aeb8cb] hover:text-[#f3f6fb] transition-colors cursor-pointer"
+                  >
+                    Load more results
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Compact Storage Footer + Rescan Action */}
+        <div className="px-3.5 py-2.5 border-t border-[#1c2332] bg-[#0f131b] shrink-0">
+          <div className="flex items-center justify-between gap-2 text-[11px] mb-1.5">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[#7c879c]">Disk Storage</span>
+              <button
+                type="button"
+                onClick={onRefreshModels}
+                className="p-0.5 rounded text-[#737e94] hover:text-[#e6ecf5] hover:bg-[#1a2230] transition-colors cursor-pointer"
+                title="Rescan local model folders"
+                aria-label="Rescan local model folders"
+              >
+                <RefreshCw className="w-3 h-3" />
+              </button>
+            </div>
             <span className="font-mono text-[#aeb8cb]">
               {system
                 ? `${formatBytes(system.storage.usedBytes)} / ${formatBytes(system.storage.totalBytes)}`
@@ -506,701 +1180,124 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             />
           </div>
         </div>
-      </aside>
-
-      {/* Middle Model List Pane */}
-      <section className="w-[380px] shrink-0 bg-[#0d1119] border-r border-[#1c2332] flex flex-col min-h-0">
-        <div className="p-4 border-b border-[#1c2332] space-y-3">
-          <div className="flex items-center justify-between">
-            <div>
-              <h2 className="text-base font-semibold text-[#f3f6fb]">Models</h2>
-              <p className="text-[11px] text-[#6e798f]">
-                {localModels.length} local · {filteredHf.length} online
-              </p>
-            </div>
-            <button
-              onClick={onRefreshModels}
-              className="p-1.5 rounded-lg bg-[#141a24] hover:bg-[#1c2536] border border-[#222c3e] text-[#8e98ad] hover:text-[#e6ecf5] cursor-pointer"
-              title="Rescan local model folders"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-[#687389] absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              ref={searchInputRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search local & Hugging Face models..."
-              className="w-full pl-8 pr-8 py-2 rounded-lg bg-[#131822] border border-[#222c3e] text-xs text-[#e6ecf5] placeholder-[#657086] focus:outline-none focus:border-[#384c70]"
-            />
-            {query && (
-              <button
-                onClick={() => setQuery("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#687389] hover:text-[#e6ecf5] cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-1">
-              {(["gguf", "whisper", "onnx", "all"] as HfFormatFilter[]).map(
-                (fmt) => (
-                  <button
-                    key={fmt}
-                    onClick={() => setHfFormat(fmt)}
-                    className={`px-2 py-1 rounded-md text-[10px] font-medium uppercase tracking-wide transition-colors cursor-pointer ${
-                      hfFormat === fmt
-                        ? "bg-[#1d273b] text-[#f3f6fb] border border-[#384c70]"
-                        : "bg-[#131822] text-[#7e8ba3] border border-[#1e2636] hover:text-[#cfd8e8]"
-                    }`}
-                  >
-                    {fmt}
-                  </button>
-                )
-              )}
-            </div>
-            <Select
-              value={sortBy}
-              onChange={(val) =>
-                setSortBy(val as "name" | "size" | "downloads")
-              }
-              size="sm"
-              align="right"
-              className="w-[118px]"
-              options={[
-                { value: "name", label: "Name (A–Z)" },
-                { value: "size", label: "Size" },
-                { value: "downloads", label: "Popular" },
-              ]}
-            />
-          </div>
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-3 space-y-5">
-          {/* Local Downloaded Section */}
-          <div>
-            <div className="text-[10px] font-semibold tracking-wider uppercase text-[#667186] px-2 mb-1.5">
-              Downloaded ({filteredLocal.length})
-            </div>
-
-            {filteredLocal.length === 0 ? (
-              <div className="px-3 py-4 rounded-lg bg-[#131822] border border-dashed border-[#242e40] text-xs text-[#687389]">
-                No local models found yet. Pick a model from Hugging Face below
-                to download, or add an existing model folder in Settings.
-              </div>
-            ) : (
-              <div className="space-y-1">
-                {filteredLocal.map((m) => {
-                  const isRunning = runningSet.has(m.id);
-                  const isSelected =
-                    selectedLocalId === m.id && !selectedHfRepoId;
-                  return (
-                    <button
-                      key={m.id}
-                      onClick={() => {
-                        setSelectedHfRepoId(null);
-                        setSelectedLocalId(m.id);
-                      }}
-                      className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer border ${
-                        isSelected
-                          ? "bg-[#162033] border-[#33486b]"
-                          : "bg-transparent hover:bg-[#131a27] border-transparent"
-                      }`}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-xs font-medium text-[#f3f6fb] truncate flex items-center gap-1.5">
-                            {m.favorite && (
-                              <Star className="w-3 h-3 text-[#f5a623] fill-[#f5a623] shrink-0" />
-                            )}
-                            <span className="truncate">{m.name}</span>
-                          </div>
-                          <div className="flex items-center gap-2 mt-1 text-[11px] text-[#7c879c]">
-                            {isRunning ? (
-                              <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
-                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                                Running
-                              </span>
-                            ) : (
-                              <span>{formatBytes(m.sizeBytes)}</span>
-                            )}
-                            {m.quantization && (
-                              <span className="font-mono text-[10px] px-1.5 py-0.2 rounded bg-[#1a2232] text-[#a5b0c4]">
-                                {m.quantization}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <span className="text-[11px] text-[#737e94] shrink-0 font-mono">
-                          {m.backendId}
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Hugging Face Hub Results */}
-          {showHuggingFace && scope === "all" && (
-            <div>
-              <div className="flex items-center justify-between px-2 mb-1.5">
-                <span className="text-[10px] font-semibold tracking-wider uppercase text-[#667186]">
-                  Hugging Face Hub ({filteredHf.length})
-                </span>
-                {hfLoading && (
-                  <RefreshCw className="w-3 h-3 text-[#f5a623] animate-spin" />
-                )}
-              </div>
-
-              {hfError ? (
-                <div className="px-3 py-3 rounded-lg bg-rose-500/10 border border-rose-500/25 text-xs text-rose-300">
-                  {hfError}
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  {filteredHf.map((m) => {
-                    const isSelected = selectedHfRepoId === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        onClick={() => {
-                          setSelectedLocalId(null);
-                          setSelectedHfRepoId(m.id);
-                        }}
-                        className={`w-full text-left px-3 py-2.5 rounded-lg transition-colors cursor-pointer border ${
-                          isSelected
-                            ? "bg-[#162033] border-[#33486b]"
-                            : "bg-transparent hover:bg-[#131a27] border-transparent"
-                        }`}
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="text-xs font-medium text-[#e6ecf5] truncate">
-                              {m.id}
-                            </div>
-                            <div className="flex items-center gap-3 mt-1 text-[11px] text-[#737e94]">
-                              <span className="inline-flex items-center gap-1">
-                                <Download className="w-3 h-3" />
-                                {formatCount(m.downloads)}
-                              </span>
-                              <span className="inline-flex items-center gap-1">
-                                <Heart className="w-3 h-3" />
-                                {formatCount(m.likes)}
-                              </span>
-                            </div>
-                          </div>
-                          <span className="text-[11px] text-[#737e94] shrink-0 font-mono">
-                            {m.inferredBackend}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
       </section>
 
-      {/* Right Detail Pane */}
-      <main className="flex-1 overflow-y-auto p-6 bg-[#0b0e14]">
-        {selectedLocal && !selectedHfRepoId ? (
-          <div className="max-w-3xl">
-            {/* Header */}
-            <div className="flex items-start justify-between gap-4">
-              <div>
-                <h1 className="text-xl font-semibold text-[#f3f6fb] break-all">
-                  {selectedLocal.name}
-                </h1>
-                <div className="flex items-center flex-wrap gap-2 mt-2 text-xs">
-                  {runningSet.has(selectedLocal.id) ? (
-                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-medium">
-                      Running
-                    </span>
-                  ) : selectedLocal.hasInstalledBackend ? (
-                    <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300/90 border border-emerald-500/20">
-                      Ready
-                    </span>
-                  ) : (
-                    <button
-                      onClick={onGoToBackends}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 cursor-pointer hover:bg-amber-500/25"
-                    >
-                      <AlertTriangle className="w-3 h-3" />
-                      Install {selectedLocal.backendId} backend
-                    </button>
-                  )}
-                  <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] text-[#aeb8cb] font-mono">
-                    {selectedLocal.backendId}
-                  </span>
-                  <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] text-[#8e98ad] capitalize">
-                    {selectedLocal.task}
-                  </span>
-                  <span className="text-[#808ba0] font-mono">
-                    {formatBytes(selectedLocal.sizeBytes)}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            {/* Primary Actions */}
-            <div className="flex items-center flex-wrap gap-2.5 mt-5">
-              {runningSet.has(selectedLocal.id) ? (
-                <button
-                  disabled={actionBusy}
-                  onClick={async () => {
-                    setActionBusy(true);
-                    try {
-                      await onUnloadModel(selectedLocal.id);
-                    } finally {
-                      setActionBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-500/40 text-rose-200 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
-                >
-                  <Square className="w-3.5 h-3.5 fill-current" />
-                  <span>{actionBusy ? "Unloading..." : "Unload"}</span>
-                </button>
-              ) : (
-                <button
-                  disabled={actionBusy || !selectedLocal.hasInstalledBackend}
-                  onClick={async () => {
-                    setActionBusy(true);
-                    try {
-                      await onLoadModel(selectedLocal.id);
-                    } finally {
-                      setActionBusy(false);
-                    }
-                  }}
-                  className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0f131b] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  <Play className="w-3.5 h-3.5 fill-current" />
-                  <span>{actionBusy ? "Loading..." : "Load"}</span>
-                </button>
-              )}
-
-              <button
-                onClick={() => handleToggleFavorite(selectedLocal)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2636] border border-[#242e40] text-xs text-[#c5cfe0] cursor-pointer"
-              >
-                <Star
-                  className={`w-3.5 h-3.5 ${
-                    selectedLocal.favorite
-                      ? "text-[#f5a623] fill-[#f5a623]"
-                      : ""
-                  }`}
-                />
-                <span>{selectedLocal.favorite ? "Favorited" : "Favorite"}</span>
-              </button>
-
-              <button
-                onClick={() => onOpenFolder(selectedLocal.filePath)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2636] border border-[#242e40] text-xs text-[#c5cfe0] cursor-pointer"
-              >
-                <FolderOpen className="w-3.5 h-3.5" />
-                <span>Folder</span>
-              </button>
-
-              <button
-                onClick={async () => {
-                  if (
-                    window.confirm(
-                      `Delete ${selectedLocal.name} from disk? This cannot be undone.`
-                    )
-                  ) {
-                    await onDeleteModel(
-                      selectedLocal.id,
-                      selectedLocal.filePath
-                    );
-                    setSelectedLocalId(null);
-                  }
-                }}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#161d29] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#242e40] text-xs text-[#c5cfe0] cursor-pointer"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete</span>
-              </button>
-            </div>
-
-            {/* Detail Sub-tabs */}
-            <div className="flex items-center gap-5 border-b border-[#1c2332] mt-6">
-              {(
-                [
-                  { id: "config", label: "Configuration" },
-                  { id: "details", label: "Files & Info" },
-                  { id: "yaml", label: "llama-swap YAML" },
-                ] as { id: DetailTab; label: string }[]
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  onClick={() => setDetailTab(tab.id)}
-                  className={`pb-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
-                    detailTab === tab.id
-                      ? "border-[#f5a623] text-[#f3f6fb]"
-                      : "border-transparent text-[#737e94] hover:text-[#c5cfe0]"
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
-
-            {detailTab === "config" && (
-              <div className="mt-5 space-y-4">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#e6ecf5]">
-                    Load settings
-                  </h3>
-                  <p className="text-xs text-[#6e798f] mt-0.5">
-                    Saved directly into{" "}
-                    <span className="font-mono">llama-swap-config.yaml</span>{" "}
-                    and hot-reloaded.
-                  </p>
-                </div>
-
-                <div className="grid grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs text-[#8b95aa] mb-1.5">
-                      Backend Engine
-                    </label>
-                    <Select
-                      value={formBackend}
-                      onChange={(val) => {
-                        setFormBackend(val);
-                        setFormVariant("");
-                      }}
-                      options={availableBackendOptions.map((b) => ({
-                        value: b.id,
-                        label: b.name,
-                      }))}
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs text-[#8b95aa] mb-1.5">
-                      Installed Variant
-                    </label>
-                    <Select
-                      value={formVariant}
-                      onChange={(val) => setFormVariant(val)}
-                      options={[
-                        { value: "", label: "Auto (first installed)" },
-                        ...selectedBackendVariants.map((v) => ({
-                          value: v,
-                          label: v,
-                        })),
-                      ]}
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-3 gap-4">
-                  <div>
-                    <label className="block text-xs text-[#8b95aa] mb-1.5">
-                      Context Size (-c)
-                    </label>
-                    <input
-                      type="number"
-                      value={formCtx}
-                      onChange={(e) => setFormCtx(e.target.value)}
-                      placeholder="e.g. 8192"
-                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#8b95aa] mb-1.5">
-                      GPU Layers (-ngl)
-                    </label>
-                    <input
-                      type="number"
-                      value={formGpuLayers}
-                      onChange={(e) => setFormGpuLayers(e.target.value)}
-                      placeholder="99"
-                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs text-[#8b95aa] mb-1.5">
-                      Idle Unload TTL (sec)
-                    </label>
-                    <input
-                      type="number"
-                      value={formTtl}
-                      onChange={(e) => setFormTtl(e.target.value)}
-                      placeholder="Default"
-                      className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <label className="block text-xs text-[#8b95aa] mb-1.5">
-                    Additional backend CLI arguments
-                  </label>
-                  <input
-                    value={formExtraArgs}
-                    onChange={(e) => setFormExtraArgs(e.target.value)}
-                    placeholder="Example: --flash-attn on --threads 8"
-                    className="w-full px-3 py-2.5 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs text-[#8b95aa] mb-1.5">
-                    Full custom command override{" "}
-                    <span className="text-[#5d687e]">(optional)</span>
-                  </label>
-                  <input
-                    value={formCustomCmd}
-                    onChange={(e) => setFormCustomCmd(e.target.value)}
-                    placeholder="Leave blank to auto-generate command from backend"
-                    className="w-full px-3 py-2.5 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
-                  />
-                </div>
-
-                <div className="flex items-center gap-2.5 pt-1">
-                  <button
-                    onClick={handleSaveConfig}
-                    className="px-4 py-2 rounded-lg bg-[#1a2436] hover:bg-[#233047] border border-[#2e3e5c] text-xs font-medium text-[#f3f6fb] transition-colors cursor-pointer"
-                  >
-                    Save
-                  </button>
-                  <button
-                    onClick={() => {
-                      setFormCtx("");
-                      setFormGpuLayers("99");
-                      setFormTtl("");
-                      setFormExtraArgs("");
-                      setFormCustomCmd("");
-                    }}
-                    className="px-4 py-2 rounded-lg bg-transparent hover:bg-[#151b26] border border-[#20293a] text-xs text-[#8b95aa] hover:text-[#e6ecf5] transition-colors cursor-pointer"
-                  >
-                    Reset to defaults
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {detailTab === "details" && (
-              <div className="mt-5 rounded-xl bg-[#131822] border border-[#1e2636] p-4 space-y-3 text-xs">
-                <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#6e798f]">Model ID</span>
-                  <span className="font-mono text-[#e6ecf5]">
-                    {selectedLocal.id}
-                  </span>
-                </div>
-                <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#6e798f]">Format</span>
-                  <span className="font-mono text-[#e6ecf5]">
-                    {selectedLocal.format}{" "}
-                    {selectedLocal.quantization
-                      ? `(${selectedLocal.quantization})`
-                      : ""}
-                  </span>
-                </div>
-                <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#6e798f]">File Path</span>
-                  <span className="font-mono text-[#b4bed1] break-all">
-                    {selectedLocal.filePath}
-                  </span>
-                </div>
-                <div className="grid grid-cols-[120px_1fr] gap-2">
-                  <span className="text-[#6e798f]">API Model Name</span>
-                  <span className="font-mono text-[#f5a623]">
-                    {selectedLocal.id}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            {detailTab === "yaml" && (
-              <pre className="mt-5 p-4 rounded-xl bg-[#10141d] border border-[#1e2636] text-[11px] font-mono text-[#c9c7bd] overflow-x-auto leading-relaxed">
-                {yamlPreview || "# No runnable models configured yet."}
-              </pre>
-            )}
-          </div>
-        ) : selectedHfRepoId ? (
-          <div className="max-w-3xl">
-            {hfDetailLoading ? (
-              <div className="flex items-center gap-2 text-xs text-[#808ba0] py-12">
-                <RefreshCw className="w-4 h-4 animate-spin text-[#f5a623]" />
-                <span>Loading Hugging Face repository...</span>
-              </div>
-            ) : hfDetail ? (
-              <div>
-                <div className="flex items-start justify-between gap-4">
-                  <div>
-                    <h1 className="text-xl font-semibold text-[#f3f6fb] break-all">
-                      {hfDetail.id}
-                    </h1>
-                    <div className="flex items-center flex-wrap gap-2 mt-2 text-xs text-[#8b95aa]">
-                      <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] font-mono text-[#cfd8e8]">
-                        {hfDetail.inferredBackend}
-                      </span>
-                      <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] capitalize">
-                        {hfDetail.inferredTask}
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <Download className="w-3.5 h-3.5" />
-                        {formatCount(hfDetail.downloads)}
-                      </span>
-                      <span className="inline-flex items-center gap-1">
-                        <Heart className="w-3.5 h-3.5" />
-                        {formatCount(hfDetail.likes)}
-                      </span>
-                      <button
-                        onClick={() =>
-                          openUrl(`https://huggingface.co/${hfDetail.id}`)
-                        }
-                        className="inline-flex items-center gap-1 text-[#f5a623] hover:underline cursor-pointer"
-                      >
-                        <Globe className="w-3.5 h-3.5" />
-                        <span>Hugging Face</span>
-                        <ExternalLink className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Files / Quantizations */}
-                <div className="mt-6">
-                  <h2 className="text-sm font-semibold text-[#e6ecf5] mb-1">
-                    Downloadable Model Files ({hfDetail.files.length})
-                  </h2>
-                  <p className="text-xs text-[#6e798f] mb-4">
-                    Pick a quantization to download directly into your Tonic
-                    models directory.
-                  </p>
-
-                  {hfDetail.files.length === 0 ? (
-                    <div className="rounded-xl border border-dashed border-[#232c3d] bg-[#111620] p-6 text-xs text-[#8a8880]">
-                      No directly downloadable <code>.gguf</code>,{" "}
-                      <code>.bin</code>, or <code>.onnx</code> files were found
-                      at the top level of this repository.
-                    </div>
-                  ) : (
-                    <div className="space-y-2">
-                      {hfDetail.files.map((f) => {
-                        const dlKey = `model:${hfDetail.id}/${f.rfilename}`;
-                        const dl = downloads[dlKey];
-                        const isBusy =
-                          dl &&
-                          (dl.status === "downloading" ||
-                            dl.status === "extracting");
-                        const pct =
-                          dl && dl.totalBytes > 0
-                            ? Math.min(
-                                100,
-                                Math.round(
-                                  (dl.downloadedBytes / dl.totalBytes) * 100
-                                )
-                              )
-                            : 0;
-
-                        return (
-                          <div
-                            key={f.rfilename}
-                            className="p-3.5 rounded-xl bg-[#131822] border border-[#1e2636] flex flex-col gap-2"
-                          >
-                            <div className="flex items-center justify-between gap-3">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                  <span className="text-xs font-mono text-[#f3f6fb] break-all">
-                                    {f.rfilename}
-                                  </span>
-                                  {f.quantization && (
-                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[#1c2433] text-[#cfcdc3]">
-                                      {f.quantization}
-                                    </span>
-                                  )}
-                                  {f.recommended && (
-                                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#f5a623]/15 text-[#f5b038] border border-[#f5a623]/30">
-                                      Recommended
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="text-[11px] text-[#838178] mt-1 font-mono">
-                                  {f.size > 0
-                                    ? formatBytes(f.size)
-                                    : "Size unknown"}
-                                </div>
-                              </div>
-
-                              {isBusy ? (
-                                <button
-                                  onClick={() => onCancelDownload(dlKey)}
-                                  className="px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs text-rose-300 shrink-0 cursor-pointer"
-                                >
-                                  Cancel ({pct}%)
-                                </button>
-                              ) : (
-                                <button
-                                  onClick={() =>
-                                    onDownloadHfFile(
-                                      hfDetail.id,
-                                      f.rfilename,
-                                      f.size
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0f131b] text-xs font-semibold shrink-0 cursor-pointer"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>Download</span>
-                                </button>
-                              )}
-                            </div>
-
-                            {isBusy && (
-                              <div>
-                                <div className="h-1.5 w-full bg-[#1e2636] rounded-full overflow-hidden">
-                                  <div
-                                    className="h-full bg-[#f5a623] transition-all"
-                                    style={{ width: `${pct}%` }}
-                                  />
-                                </div>
-                                <div className="flex justify-between text-[10px] text-[#808ba0] mt-1 font-mono">
-                                  <span>{pct}%</span>
-                                  <span>
-                                    {formatBytes(dl.downloadedBytes)} /{" "}
-                                    {formatBytes(dl.totalBytes)}
-                                  </span>
-                                </div>
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <div className="text-xs text-[#8a8880]">
-                Could not load repository details.
-              </div>
-            )}
+      {/* Right Detail Workspace */}
+      <main className="flex-1 flex flex-col min-w-0 overflow-hidden bg-[#0b0e14]">
+        {mode === "library" && selectedLocal ? (
+          <LocalModelDetail
+            isActive={isActive}
+            model={selectedLocal}
+            localModels={localModels}
+            backends={backends}
+            routerStatus={routerStatus}
+            system={system}
+            runningSet={runningSet}
+            concurrencyMode={concurrencyMode}
+            form={form}
+            setForm={setForm}
+            isDirty={isConfigDirty}
+            savingConfig={savingConfig}
+            isModelBusy={busyModelIds.has(selectedLocal.id)}
+            detailTab={detailTab}
+            onChangeDetailTab={setDetailTab}
+            yamlPreview={yamlPreview}
+            onSaveConfig={handleSaveConfig}
+            onResetForm={() => resetFormFromModel(selectedLocal)}
+            onToggleFavorite={handleToggleFavorite}
+            onLoadModel={(id) => runModelAction(id, onLoadModel)}
+            onUnloadModel={(id) => runModelAction(id, onUnloadModel)}
+            onRequestDelete={setDeleteTarget}
+            onOpenFolder={onOpenFolder}
+            onGoToBackends={() => guardUnsaved(onGoToBackends)}
+            onChatWithModel={onChatWithModel}
+            availableBackendOptions={availableBackendOptions}
+          />
+        ) : mode === "discover" && selectedHfRepoId ? (
+          <div className="flex-1 overflow-y-auto p-6">
+            <DiscoverModelDetail
+              repoId={selectedHfRepoId}
+              detail={selectedHfDetail}
+              loading={hfDetailLoading}
+              error={hfDetailError}
+              system={system}
+              browserOptions={browserOptions}
+              onChangeBrowserOptions={setBrowserOptions}
+              downloads={downloads}
+              localByFilename={localByFilename}
+              onRetry={() => setHfDetailReloadTick((t) => t + 1)}
+              onSelectRepo={(repoId) => {
+                setSelectedHfRepoId(repoId);
+                setHfDetailReloadTick(0);
+              }}
+              onOpenInstalled={handleOpenInstalledFromDiscover}
+              onDownloadHfFile={onDownloadHfFile}
+              onCancelDownload={onCancelDownload}
+              onGoToSettings={onGoToSettings}
+            />
           </div>
         ) : (
-          <div className="h-full flex flex-col items-center justify-center text-center text-[#687389] gap-3">
+          <div className="flex-1 flex flex-col items-center justify-center text-center text-[#687389] gap-3 p-6">
             <Box className="w-10 h-10 text-[#2d394f]" />
             <div className="text-sm text-[#9aa4b8] font-medium">
-              Select a model to inspect or download
+              {mode === "library"
+                ? "Select a local model to configure or load"
+                : "Select a Hugging Face repository to inspect files"}
             </div>
-            <p className="text-xs max-w-sm">
-              Browse local models across your folders or search Hugging Face to
-              download GGUF, Whisper, and ONNX weights.
+            <p className="text-xs max-w-sm leading-relaxed">
+              {mode === "library"
+                ? "Configure context, GPU offload, and preloading, then load weights directly into llama-swap."
+                : "Compare quantization sizes and estimated decode speed against your hardware before downloading."}
             </p>
           </div>
         )}
       </main>
+
+      {/* Delete Model Confirmation Dialog */}
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        title="Delete model from disk?"
+        description={
+          deleteTarget ? (
+            <>
+              Move this{" "}
+              {deleteTarget.format.startsWith("ONNX")
+                ? "model folder and all of its contents"
+                : /-00001-of-\d{5}\.gguf$/i.test(deleteTarget.filePath)
+                  ? "split model and all its parts"
+                  : "file"}{" "}
+              to the Recycle Bin?
+              <span className="block break-all font-mono text-[#e6ecf5] mt-1">
+                {deleteTarget.filePath}
+              </span>
+              <span className="block font-mono text-[#8b95aa] mt-0.5">
+                {formatBytes(deleteTarget.sizeBytes)}
+              </span>
+            </>
+          ) : null
+        }
+        confirmLabel="Move to Recycle Bin"
+        destructive
+        busy={deleteBusy}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      {/* Unsaved Changes Confirmation Dialog */}
+      <ConfirmDialog
+        open={Boolean(pendingAction)}
+        title="Discard unsaved changes?"
+        description="You have unsaved configuration edits for this model. Switching now will discard them."
+        confirmLabel="Discard Changes"
+        destructive
+        onConfirm={() => {
+          const fn = pendingAction;
+          setPendingAction(null);
+          if (selectedLocal) resetFormFromModel(selectedLocal);
+          fn?.();
+        }}
+        onCancel={() => setPendingAction(null)}
+      />
     </div>
   );
 };

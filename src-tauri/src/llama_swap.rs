@@ -1,17 +1,39 @@
-use crate::backends::find_installed_binary_for_backend;
+use crate::backends::{
+    find_installed_backend_binary_and_variant, find_installed_binary_for_backend,
+    find_installed_cuda_runtime_dirs,
+};
 use crate::models::scan_local_models;
 use crate::state::AppState;
+mod logs;
+#[cfg(test)]
+use logs::classify_log_level;
+#[cfg(test)]
+use logs::drain_complete_log_lines;
+pub use logs::{stop_external_log_stream, sync_external_log_stream};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
 use tauri::{AppHandle, Emitter};
-use tokio::io::{AsyncBufReadExt, BufReader};
+
 use tokio::process::Command;
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
+#[cfg(target_os = "windows")]
+const WINDOWS_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WINDOWS_STARTUP_VALUE_NAME: &str = "TonicLlamaSwap";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningModelInfo {
+    pub id: String,
+    pub state: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,10 +42,35 @@ pub struct RouterStatus {
     pub managed_by_tonic: bool,
     pub endpoint_url: String,
     pub ui_url: String,
+    pub listen_host: String,
+    pub listen_port: u16,
+    pub uptime_secs: Option<u64>,
     pub binary_path: Option<String>,
     pub version: Option<String>,
     pub running_models: Vec<String>,
+    pub running_model_states: Vec<RunningModelInfo>,
     pub config_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTestResult {
+    pub model_id: String,
+    pub latency_ms: u64,
+    pub prompt_ms: Option<f64>,
+    pub generation_ms: Option<f64>,
+    pub status_code: u16,
+    pub reply: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub tokens_per_sec: Option<f64>,
+}
+
+pub(crate) fn local_connect_host(host: &str) -> &str {
+    match host.trim() {
+        "" | "0.0.0.0" | "::" | "[::]" => "127.0.0.1",
+        other => other,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -31,14 +78,43 @@ struct SwapConfig {
     #[serde(rename = "healthCheckTimeout")]
     health_check_timeout: u32,
     models: BTreeMap<String, SwapModelEntry>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    groups: BTreeMap<String, SwapGroupEntry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hooks: Option<SwapHooks>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct SwapHooks {
+    on_startup: SwapOnStartupHook,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct SwapOnStartupHook {
+    preload: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct SwapModelEntry {
     cmd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<String>,
     ttl: u32,
     #[serde(rename = "checkEndpoint", skip_serializing_if = "Option::is_none")]
     check_endpoint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct SwapGroupEntry {
+    swap: bool,
+    exclusive: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    persistent: bool,
+    members: Vec<String>,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 pub fn detect_llama_swap_binary(state: &AppState) -> Option<String> {
@@ -88,6 +164,20 @@ pub fn detect_llama_swap_binary(state: &AppState) -> Option<String> {
 }
 
 pub fn probe_llama_swap_version(binary_path: &str) -> Option<String> {
+    type VersionEntry = (String, Option<SystemTime>, Option<String>);
+    static VERSION_CACHE: OnceLock<Mutex<Option<VersionEntry>>> = OnceLock::new();
+    let mtime = fs::metadata(binary_path)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let cache = VERSION_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_path, cached_mtime, cached_ver)) = guard.as_ref() {
+            if cached_path == binary_path && *cached_mtime == mtime {
+                return cached_ver.clone();
+            }
+        }
+    }
+
     let mut cmd = std::process::Command::new(binary_path);
     cmd.arg("--version");
     #[cfg(target_os = "windows")]
@@ -95,21 +185,33 @@ pub fn probe_llama_swap_version(binary_path: &str) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let output = cmd.output().ok()?;
-    let text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    for token in text.split_whitespace() {
-        if token.starts_with('v') && token.len() > 1 && token[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
-            return Some(token.to_string());
-        }
+    let version = cmd.output().ok().and_then(|output| {
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        text.split_whitespace()
+            .find(|token| {
+                token.starts_with('v')
+                    && token.len() > 1
+                    && token[1..].chars().all(|c| c.is_ascii_digit() || c == '.')
+            })
+            .map(|token| token.to_string())
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((binary_path.to_string(), mtime, version.clone()));
     }
-    None
+    version
 }
 
-pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
+type RoutingConfig = (
+    BTreeMap<String, SwapModelEntry>,
+    BTreeMap<String, SwapGroupEntry>,
+    Vec<String>,
+);
+fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
     let settings = state.settings.lock().map_err(|e| e.to_string())?.clone();
     let custom_backends = state
         .custom_backends
@@ -119,6 +221,8 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
     let local_models = scan_local_models(state);
 
     let mut models_map = BTreeMap::new();
+    let mut routable_meta: Vec<(String, String, String)> = Vec::new();
+    let mut preload_models: Vec<String> = Vec::new();
 
     for m in local_models {
         let ttl = m.ttl_secs.unwrap_or(settings.default_ttl_secs);
@@ -126,14 +230,19 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
         // If user explicitly provided a full custom command, honor it verbatim
         if let Some(custom) = &m.custom_cmd {
             if !custom.trim().is_empty() {
+                if m.preload_on_start {
+                    preload_models.push(m.id.clone());
+                }
                 models_map.insert(
                     m.id.clone(),
                     SwapModelEntry {
                         cmd: custom.trim().to_string(),
+                        proxy: None,
                         ttl,
                         check_endpoint: None,
                     },
                 );
+                routable_meta.push((m.id, m.task, m.concurrency));
                 continue;
             }
         }
@@ -149,10 +258,14 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
                 cmd.push(' ');
                 cmd.push_str(m.extra_args.trim());
             }
+            if m.preload_on_start {
+                preload_models.push(m.id.clone());
+            }
             models_map.insert(
                 m.id.clone(),
                 SwapModelEntry {
                     cmd,
+                    proxy: None,
                     ttl,
                     check_endpoint: if cb.check_endpoint.trim().is_empty() {
                         None
@@ -161,56 +274,65 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
                     },
                 },
             );
+            routable_meta.push((m.id, m.task, m.concurrency));
             continue;
         }
 
-        let Some(bin_path) =
-            find_installed_binary_for_backend(state, &m.backend_id, m.variant_id.as_deref())
-        else {
+        let Some((bin_path, resolved_variant)) = find_installed_backend_binary_and_variant(
+            state,
+            &m.backend_id,
+            m.variant_id.as_deref(),
+        ) else {
             continue;
         };
 
-        let (cmd, check_endpoint) = match m.backend_id.as_str() {
+        let (cmd, proxy, check_endpoint) = match m.backend_id.as_str() {
             "llama.cpp" | "ik_llama.cpp" => {
-                let mut parts = vec![
-                    format!("\"{}\"", bin_path),
-                    "--port ${PORT}".to_string(),
-                    format!("-m \"{}\"", m.file_path),
-                ];
-                if let Some(ctx) = m.ctx_size {
-                    parts.push(format!("-c {}", ctx));
-                }
-                if let Some(ngl) = m.gpu_layers {
-                    parts.push(format!("-ngl {}", ngl));
-                }
-                if m.task == "embed" {
-                    parts.push("--embedding".to_string());
-                }
-                if !m.extra_args.trim().is_empty() {
-                    parts.push(m.extra_args.trim().to_string());
-                }
-                (parts.join(" "), Some("/health".to_string()))
+                let caps =
+                    crate::backends::probe_binary_cli_caps(state, &bin_path).unwrap_or_default();
+                (
+                    build_llama_server_cmd(&bin_path, &m, caps),
+                    None,
+                    Some("/health".to_string()),
+                )
             }
-            "whisper.cpp" => {
-                let mut parts = vec![
-                    format!("\"{}\"", bin_path),
-                    "--port ${PORT}".to_string(),
-                    format!("-m \"{}\"", m.file_path),
-                ];
-                if !m.extra_args.trim().is_empty() {
-                    parts.push(m.extra_args.trim().to_string());
-                }
-                (parts.join(" "), Some("/".to_string()))
-            }
+            "whisper.cpp" => (
+                build_whisper_server_cmd(&bin_path, &m.file_path, &m.extra_args),
+                None,
+                Some("/".to_string()),
+            ),
             "sherpa-onnx" => {
-                let mut parts = vec![
-                    format!("\"{}\"", bin_path),
-                    "--port=${PORT}".to_string(),
-                ];
+                let mut sherpa_args =
+                    build_sherpa_onnx_model_args(Path::new(&m.file_path), &m.extra_args);
+                let (runtime_args, extra_dll_dirs) = build_sherpa_onnx_runtime_args(
+                    state,
+                    Path::new(&bin_path),
+                    resolved_variant.as_deref(),
+                    &m.extra_args,
+                );
+                sherpa_args.extend(runtime_args);
                 if !m.extra_args.trim().is_empty() {
-                    parts.push(m.extra_args.trim().to_string());
+                    sherpa_args.push(m.extra_args.trim().to_string());
                 }
-                (parts.join(" "), None)
+                let adapter = crate::adapters::sherpa()?;
+                let mut parts = vec![
+                    format!("\"{}\"", adapter.to_string_lossy()),
+                    "--port".to_string(),
+                    "${PORT}".to_string(),
+                    "--bin".to_string(),
+                    format!("\"{}\"", bin_path),
+                ];
+                for dir in extra_dll_dirs {
+                    parts.push("--extra-path".to_string());
+                    parts.push(format!("\"{}\"", dir.to_string_lossy()));
+                }
+                parts.push("--".to_string());
+                parts.extend(sherpa_args);
+                (
+                    parts.join(" "),
+                    Some("http://127.0.0.1:${PORT}".to_string()),
+                    Some("/health".to_string()),
+                )
             }
             "stable-diffusion.cpp" => {
                 let mut parts = vec![
@@ -221,58 +343,621 @@ pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
                 if !m.extra_args.trim().is_empty() {
                     parts.push(m.extra_args.trim().to_string());
                 }
-                (parts.join(" "), None)
+                (parts.join(" "), None, None)
             }
             _ => continue,
         };
 
+        if m.preload_on_start {
+            preload_models.push(m.id.clone());
+        }
         models_map.insert(
             m.id.clone(),
             SwapModelEntry {
                 cmd,
+                proxy,
                 ttl,
                 check_endpoint,
             },
         );
+        routable_meta.push((m.id, m.task, m.concurrency));
     }
 
+    let groups_map = build_groups_map(&settings.concurrency_mode, &routable_meta);
+    Ok((models_map, groups_map, preload_models))
+}
+
+fn extra_args_has_flag(extra_args: &str, flags: &[&str]) -> bool {
+    extra_args.split_whitespace().any(|tok| {
+        flags.iter().any(|f| {
+            tok == *f
+                || tok
+                    .strip_prefix(f)
+                    .is_some_and(|rest| rest.starts_with('='))
+        })
+    })
+}
+
+fn build_llama_server_cmd(
+    bin_path: &str,
+    m: &crate::models::LocalModel,
+    caps: crate::backends::BackendCliCaps,
+) -> String {
+    let mut parts = vec![
+        format!("\"{}\"", bin_path),
+        "--port ${PORT}".to_string(),
+        format!("-m \"{}\"", m.file_path),
+    ];
+    if let Some(slots) = m.parallel_slots.filter(|n| *n > 0) {
+        parts.push(format!("--parallel {slots}"));
+    }
+    if let Some(ctx) = m.ctx_size {
+        parts.push(format!("-c {}", ctx));
+    }
+    if let Some(ngl) = m.gpu_layers {
+        parts.push(format!("-ngl {}", ngl));
+    } else if m.gpu_fit_mode != "off"
+        && caps.supports_fit
+        && !extra_args_has_flag(&m.extra_args, &["--fit", "-fit"])
+    {
+        parts.push("--fit on".to_string());
+    }
+    if let Some(kv) = m.kv_cache_preset.as_deref() {
+        if caps.supports_kv_quant {
+            if !extra_args_has_flag(&m.extra_args, &["-fa", "--flash-attn"]) {
+                if caps.supports_fa_value {
+                    parts.push("-fa on".to_string());
+                } else {
+                    parts.push("-fa".to_string());
+                }
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-ctk", "--cache-type-k"]) {
+                parts.push(format!("-ctk {}", kv));
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-ctv", "--cache-type-v"]) {
+                parts.push(format!("-ctv {}", kv));
+            }
+        }
+    }
+    if let Some(mmproj) = crate::inventory::resolve_effective_mmproj(
+        m.mmproj_path.as_deref(),
+        m.detected_mmproj_path.as_deref(),
+    ) {
+        if caps.supports_mmproj
+            && Path::new(mmproj).is_file()
+            && !extra_args_has_flag(&m.extra_args, &["--mmproj"])
+        {
+            parts.push(format!("--mmproj \"{}\"", mmproj));
+        }
+    }
+    if m.task == "embed" {
+        parts.push("--embedding".to_string());
+    }
+    if !m.extra_args.trim().is_empty() {
+        parts.push(m.extra_args.trim().to_string());
+    }
+    parts.join(" ")
+}
+
+fn build_whisper_server_cmd(bin_path: &str, model_path: &str, extra_args: &str) -> String {
+    let mut parts = vec![
+        format!("\"{}\"", bin_path),
+        "--port ${PORT}".to_string(),
+        format!("-m \"{}\"", model_path),
+    ];
+    let trimmed_extra = extra_args.trim();
+    let has_inference_path = trimmed_extra
+        .split_whitespace()
+        .any(|tok| tok == "--inference-path" || tok.starts_with("--inference-path="));
+    if !has_inference_path {
+        parts.push("--inference-path /v1/audio/transcriptions".to_string());
+    }
+    if !trimmed_extra.is_empty() {
+        parts.push(trimmed_extra.to_string());
+    }
+    parts.join(" ")
+}
+
+/// Partition routable models into llama-swap `groups` based on the global concurrency
+/// policy and per-model overrides (`auto` | `coexist` | `exclusive`).
+/// Each model belongs to at most one group; ungrouped models fall into llama-swap's
+/// implicit single-swap default group.
+fn build_groups_map(
+    global_mode: &str,
+    routable_models: &[(String, String, String)],
+) -> BTreeMap<String, SwapGroupEntry> {
+    let mut pinned: Vec<String> = Vec::new();
+    let mut exclusive: Vec<String> = Vec::new();
+    let mut concurrent: Vec<String> = Vec::new();
+    let mut task_buckets: BTreeMap<&'static str, Vec<String>> = BTreeMap::new();
+
+    for (id, task, concurrency) in routable_models {
+        match concurrency.as_str() {
+            "coexist" => pinned.push(id.clone()),
+            "exclusive" => exclusive.push(id.clone()),
+            _ => match global_mode {
+                "concurrent" => concurrent.push(id.clone()),
+                "byTask" => {
+                    let bucket = match task.as_str() {
+                        "chat" | "vision" => "chat",
+                        "embed" => "embed",
+                        "audio" => "audio",
+                        "image" => "image",
+                        _ => "other",
+                    };
+                    task_buckets.entry(bucket).or_default().push(id.clone());
+                }
+                // "single" (default): leave auto models ungrouped so they use llama-swap's
+                // built-in exclusive single-swap default group.
+                _ => {}
+            },
+        }
+    }
+
+    let mut groups = BTreeMap::new();
+
+    if !pinned.is_empty() {
+        groups.insert(
+            "pinned".to_string(),
+            SwapGroupEntry {
+                swap: false,
+                exclusive: false,
+                persistent: true,
+                members: pinned,
+            },
+        );
+    }
+
+    if !exclusive.is_empty() {
+        groups.insert(
+            "exclusive".to_string(),
+            SwapGroupEntry {
+                swap: true,
+                exclusive: true,
+                persistent: false,
+                members: exclusive,
+            },
+        );
+    }
+
+    if !concurrent.is_empty() {
+        groups.insert(
+            "concurrent".to_string(),
+            SwapGroupEntry {
+                swap: false,
+                exclusive: false,
+                persistent: false,
+                members: concurrent,
+            },
+        );
+    }
+
+    for (bucket, members) in task_buckets {
+        if members.is_empty() {
+            continue;
+        }
+        let swap = bucket != "embed";
+        groups.insert(
+            bucket.to_string(),
+            SwapGroupEntry {
+                swap,
+                exclusive: false,
+                persistent: false,
+                members,
+            },
+        );
+    }
+
+    groups
+}
+
+fn build_hooks(preload_models: Vec<String>) -> Option<SwapHooks> {
+    if preload_models.is_empty() {
+        None
+    } else {
+        Some(SwapHooks {
+            on_startup: SwapOnStartupHook {
+                preload: preload_models,
+            },
+        })
+    }
+}
+
+fn make_config(state: &AppState) -> Result<SwapConfig, String> {
+    let (models_map, groups_map, preload_models) = build_models_and_groups(state)?;
     let cfg = SwapConfig {
         health_check_timeout: 180,
         models: models_map,
+        groups: groups_map,
+        hooks: build_hooks(preload_models),
     };
 
-    let yaml = serde_yaml::to_string(&cfg).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+pub fn build_config_yaml(state: &AppState) -> Result<String, String> {
+    render_config(&make_config(state)?)
+}
+fn render_config(cfg: &SwapConfig) -> Result<String, String> {
+    let yaml = serde_yaml::to_string(cfg).map_err(|e| e.to_string())?;
     Ok(format!(
         "# Auto-generated by Tonic — edits are watched live by llama-swap\n{}",
         yaml
     ))
 }
 
-pub fn write_config_yaml(state: &AppState) -> Result<PathBuf, String> {
-    let yaml = build_config_yaml(state)?;
-    let path = state.config_yaml_path();
+pub fn build_model_config_yaml(state: &AppState, model_id: &str) -> Result<String, String> {
+    let (mut models_map, groups_map, preload_models) = build_models_and_groups(state)?;
+    if let Some(entry) = models_map.remove(model_id) {
+        let mut single = BTreeMap::new();
+        single.insert(model_id.to_string(), entry);
+        let yaml = serde_yaml::to_string(&single).map_err(|e| e.to_string())?;
+        let mut out = format!(
+            "# llama-swap entry for '{}'\nmodels:\n{}",
+            model_id,
+            yaml.lines()
+                .map(|l| format!("  {}", l))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        if let Some((group_name, group_entry)) = groups_map
+            .into_iter()
+            .find(|(_, g)| g.members.iter().any(|m| m == model_id))
+        {
+            let mut single_group = BTreeMap::new();
+            single_group.insert(group_name, group_entry);
+            if let Ok(group_yaml) = serde_yaml::to_string(&single_group) {
+                out.push_str("\n\ngroups:\n");
+                out.push_str(
+                    &group_yaml
+                        .lines()
+                        .map(|l| format!("  {}", l))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                );
+            }
+        } else {
+            out.push_str("\n\n# Group: default (single-model swap)");
+        }
+
+        if preload_models.iter().any(|p| p == model_id) {
+            if let Some(hooks) = build_hooks(vec![model_id.to_string()]) {
+                if let Ok(hooks_yaml) = serde_yaml::to_string(&hooks) {
+                    out.push_str("\n\nhooks:\n");
+                    out.push_str(
+                        &hooks_yaml
+                            .lines()
+                            .map(|l| format!("  {}", l))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            }
+        }
+
+        Ok(out)
+    } else {
+        Ok(format!(
+            "# '{}' is not currently routed by llama-swap.\n# Ensure a routable server backend is installed, or set a Custom Command in Configuration.",
+            model_id
+        ))
+    }
+}
+
+fn write_text_if_changed(path: &Path, content: &str) -> Result<bool, String> {
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == content {
+            return Ok(false);
+        }
+    }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    fs::write(&path, yaml).map_err(|e| e.to_string())?;
+    crate::persistence::atomic_write(path, content.as_bytes())?;
+    Ok(true)
+}
+
+pub fn write_config_yaml_if_changed(state: &AppState) -> Result<(PathBuf, bool), String> {
+    let _writer = state.config_writer.lock().map_err(|e| e.to_string())?;
+    let yaml = build_config_yaml(state)?;
+    let path = state.config_yaml_path();
+    let changed = write_text_if_changed(&path, &yaml)?;
+    Ok((path, changed))
+}
+
+pub fn write_config_yaml(state: &AppState) -> Result<PathBuf, String> {
+    let (path, _) = write_config_yaml_if_changed(state)?;
     Ok(path)
 }
 
+pub async fn sync_config(state: &AppState) -> Result<(PathBuf, bool), String> {
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || write_config_yaml_if_changed(&state))
+        .await
+        .map_err(|e| e.to_string())?
+}
+pub async fn ensure_router_running(
+    app: &AppHandle,
+    state: &AppState,
+) -> Result<RouterStatus, String> {
+    serialized_start(
+        state,
+        || async {
+            let status = get_router_status(state).await;
+            (status.running || status.managed_by_tonic).then_some(status)
+        },
+        || start_locked(app, state),
+    )
+    .await.and_then(|status|if status.running{Ok(status)}else{Err("The router process is alive but its API is unavailable. Check Monitor before restarting.".into())})
+}
+pub(crate) async fn serialized_start<T, Check, Launch>(
+    state: &AppState,
+    check: impl FnOnce() -> Check,
+    launch: impl FnOnce() -> Launch,
+) -> Result<T, String>
+where
+    Check: std::future::Future<Output = Option<T>>,
+    Launch: std::future::Future<Output = Result<T, String>>,
+{
+    let _guard = state.lifecycle.lock().await;
+    if let Some(current) = check().await {
+        return Ok(current);
+    }
+    launch().await
+}
 pub async fn start_router(app: &AppHandle, state: &AppState) -> Result<RouterStatus, String> {
+    let _guard = state.lifecycle.lock().await;
+    start_locked(app, state).await
+}
+pub(crate) fn spawn_router(
+    binary: &str,
+    config_path: &Path,
+    listen_addr: &str,
+) -> Result<tokio::process::Child, String> {
+    let mut cmd = Command::new(binary);
+    cmd.args([
+        "--config",
+        &config_path.to_string_lossy(),
+        "--watch-config",
+        "--listen",
+        listen_addr,
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+
+    cmd.kill_on_drop(false);
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start llama-swap: {}", e))?;
+
+    Ok(child)
+}
+async fn start_locked(app: &AppHandle, state: &AppState) -> Result<RouterStatus, String> {
     let binary = detect_llama_swap_binary(state)
         .ok_or_else(|| "llama-swap binary not found. Install it from the Backends tab or set its path in Settings.".to_string())?;
 
-    let config_path = write_config_yaml(state)?;
+    let (config_path, _) = sync_config(state).await?;
     let (host, port) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (s.listen_host.clone(), s.listen_port)
     };
 
-    // Stop any existing managed instance first
-    stop_router(state).await?;
+    // Stop any existing managed instance or external log stream first
+    stop_external_log_stream(state).await;
+    stop_managed_router(state).await?;
 
     let listen_addr = format!("{}:{}", host, port);
-    let mut cmd = Command::new(&binary);
+    let mut guard = state.router_child.lock().await;
+    *guard = Some(spawn_router(&binary, &config_path, &listen_addr)?);
+    drop(guard);
+    let line = state.push_log(
+        "info",
+        format!("Started llama-swap on http://{}", listen_addr),
+    );
+    let _ = app.emit("router-log", line);
+
+    if let Ok(mut started) = state.router_started_at.lock() {
+        *started = Some(chrono::Utc::now());
+    }
+
+    let mut delay = 25;
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            let status = get_router_status(state).await;
+            if !status.managed_by_tonic {
+                return Err(
+                    "llama-swap exited before becoming ready. Check the port and configuration."
+                        .into(),
+                );
+            }
+            if status.running {
+                sync_external_log_stream(app, state, &status).await;
+                return Ok(status);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(500);
+        }
+    })
+    .await
+    .map_err(|_| {
+        "Router process started but its API did not become ready in 15 seconds".to_string()
+    })?
+}
+pub async fn stop_session_router(state: &AppState) {
+    if !state.settings.lock().is_ok_and(|s| s.session_only) {
+        return;
+    }
+    let _guard = state.lifecycle.lock().await;
+    if let Err(err) = stop_managed_router(state).await {
+        state.push_log("error", err);
+    }
+}
+
+async fn stop_managed_router(state: &AppState) -> Result<bool, String> {
+    let mut guard = state.router_child.lock().await;
+    if let Some(child) = guard.as_mut() {
+        if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+            child
+                .kill()
+                .await
+                .map_err(|e| format!("Failed to stop llama-swap: {e}"))?;
+        }
+        *guard = None;
+        state.model_capabilities_cache.lock().unwrap().clear();
+        if let Ok(mut started) = state.router_started_at.lock() {
+            *started = None;
+        }
+        state.push_log("info", "Stopped llama-swap router");
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+pub async fn stop_router(state: &AppState) -> Result<(), String> {
+    let _guard = state.lifecycle.lock().await;
+    if stop_managed_router(state).await? {
+        return Ok(());
+    }
+    let status = get_router_status(state).await;
+    if status.running {
+        return Err(
+            "llama-swap is running externally (not started by Tonic). Stop it from Monitor -> Processes or its own terminal."
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+fn build_windows_startup_command(exe_path: &Path) -> String {
+    let raw = exe_path.to_string_lossy();
+    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    format!("\"{}\" --start-router", cleaned)
+}
+
+#[cfg(target_os = "windows")]
+fn is_windows_startup_registered() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("reg")
+        .args(["query", WINDOWS_RUN_KEY, "/v", WINDOWS_STARTUP_VALUE_NAME])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn sync_windows_startup(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+
+    if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Failed to locate Tonic executable: {}", e))?;
+        let command_value = build_windows_startup_command(&exe);
+        let output = std::process::Command::new("reg")
+            .args([
+                "add",
+                WINDOWS_RUN_KEY,
+                "/v",
+                WINDOWS_STARTUP_VALUE_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                &command_value,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to register Windows startup entry: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "Failed to register Windows startup entry: {}",
+                if stderr.is_empty() {
+                    format!("reg.exe exited with {}", output.status)
+                } else {
+                    stderr
+                }
+            ));
+        }
+    } else if is_windows_startup_registered() {
+        let output = std::process::Command::new("reg")
+            .args([
+                "delete",
+                WINDOWS_RUN_KEY,
+                "/v",
+                WINDOWS_STARTUP_VALUE_NAME,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Failed to remove Windows startup entry: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!(
+                "Failed to remove Windows startup entry: {}",
+                if stderr.is_empty() {
+                    format!("reg.exe exited with {}", output.status)
+                } else {
+                    stderr
+                }
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn sync_windows_startup(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+/// Headless launcher invoked via `tonic.exe --start-router` from Windows Startup apps.
+/// Generates `llama-swap-config.yaml` and spawns `llama-swap` without opening Tonic's UI.
+pub fn run_start_router_detached() -> Result<(), String> {
+    let state = AppState::new();
+    let (host, port) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.listen_host.clone(), s.listen_port)
+    };
+
+    let connect_host = local_connect_host(&host);
+    let running_url = format!("http://{}:{}/running", connect_host, port);
+    let already_running = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Failed to initialize runtime: {}", e))?
+        .block_on(async {
+            state
+                .http_client
+                .get(&running_url)
+                .timeout(std::time::Duration::from_millis(900))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false)
+        });
+
+    if already_running {
+        return Ok(());
+    }
+
+    let binary = detect_llama_swap_binary(&state).ok_or_else(|| {
+        "llama-swap binary not found. Install it from Tonic's Backends tab or set its path in Settings."
+            .to_string()
+    })?;
+
+    let config_path = write_config_yaml(&state)?;
+
+    let listen_addr = format!("{}:{}", host, port);
+    let mut cmd = std::process::Command::new(&binary);
     cmd.args([
         "--config",
         &config_path.to_string_lossy(),
@@ -280,63 +965,24 @@ pub async fn start_router(app: &AppHandle, state: &AppState) -> Result<RouterSta
         "--listen",
         &listen_addr,
     ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
 
     #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to start llama-swap: {}", e))?;
-
-    let line = state.push_log(
-        "info",
-        format!("Started llama-swap on http://{}", listen_addr),
-    );
-    let _ = app.emit("router-log", line);
-
-    if let Some(stdout) = child.stdout.take() {
-        let app_clone = app.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(msg)) = reader.next_line().await {
-                let state = app_clone.state::<AppState>();
-                let log = state.push_log("info", msg);
-                let _ = app_clone.emit("router-log", log);
-            }
-        });
-    }
-
-    if let Some(stderr) = child.stderr.take() {
-        let app_clone = app.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(msg)) = reader.next_line().await {
-                let state = app_clone.state::<AppState>();
-                let log = state.push_log("warn", msg);
-                let _ = app_clone.emit("router-log", log);
-            }
-        });
-    }
-
     {
-        let mut guard = state.router_child.lock().await;
-        *guard = Some(child);
+        use std::os::windows::process::CommandExt;
+        // Use CREATE_NO_WINDOW alone (never combined with DETACHED_PROCESS):
+        // Windows ignores CREATE_NO_WINDOW when DETACHED_PROCESS is set, leaving llama-swap
+        // with no console session so child console tools (like llama-swap's nvidia-smi GPU
+        // monitor) pop up visible Windows Terminal windows. CREATE_NO_WINDOW attaches a hidden
+        // console that children silently inherit, while llama-swap still outlives this launcher.
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    // Give llama-swap a short moment to bind the socket
-    tokio::time::sleep(std::time::Duration::from_millis(450)).await;
-    Ok(get_router_status(state).await)
-}
+    cmd.spawn()
+        .map_err(|e| format!("Failed to spawn llama-swap: {}", e))?;
 
-pub async fn stop_router(state: &AppState) -> Result<(), String> {
-    let mut guard = state.router_child.lock().await;
-    if let Some(mut child) = guard.take() {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        state.push_log("info", "Stopped llama-swap router");
-    }
     Ok(())
 }
 
@@ -347,11 +993,18 @@ pub async fn get_router_status(state: &AppState) -> RouterStatus {
         .map(|s| (s.listen_host.clone(), s.listen_port))
         .unwrap_or_else(|_| ("127.0.0.1".to_string(), 8080));
 
-    let base_url = format!("http://{}:{}", host, port);
+    let connect_host = local_connect_host(&host);
+    let base_url = format!("http://{}:{}", connect_host, port);
     let endpoint_url = format!("{}/v1", base_url);
     let ui_url = format!("{}/ui/", base_url);
-    let binary_path = detect_llama_swap_binary(state);
-    let version = binary_path.as_deref().and_then(probe_llama_swap_version);
+    let owned = state.clone();
+    let (binary_path, version) = tokio::task::spawn_blocking(move || {
+        let path = detect_llama_swap_binary(&owned);
+        let version = path.as_deref().and_then(probe_llama_swap_version);
+        (path, version)
+    })
+    .await
+    .unwrap_or_default();
     let config_path = state.config_yaml_path().to_string_lossy().to_string();
 
     let managed_by_tonic = {
@@ -361,6 +1014,9 @@ pub async fn get_router_status(state: &AppState) -> RouterStatus {
                 Ok(None) => true,
                 _ => {
                     *guard = None;
+                    if let Ok(mut started) = state.router_started_at.lock() {
+                        *started = None;
+                    }
                     false
                 }
             }
@@ -372,6 +1028,7 @@ pub async fn get_router_status(state: &AppState) -> RouterStatus {
     // Probe running models from llama-swap HTTP API
     let mut running = false;
     let mut running_models = Vec::new();
+    let mut running_model_states = Vec::new();
 
     if let Ok(resp) = state
         .http_client
@@ -381,69 +1038,179 @@ pub async fn get_router_status(state: &AppState) -> RouterStatus {
         .await
     {
         if resp.status().is_success() {
-            running = true;
             if let Ok(val) = resp.json::<serde_json::Value>().await {
                 if let Some(arr) = val.get("running").and_then(|v| v.as_array()) {
+                    running = true;
                     for item in arr {
                         if let Some(m) = item.get("model").and_then(|v| v.as_str()) {
+                            let state_str = item
+                                .get("state")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("ready")
+                                .to_string();
                             running_models.push(m.to_string());
+                            running_model_states.push(RunningModelInfo {
+                                id: m.to_string(),
+                                state: state_str,
+                            });
                         } else if let Some(s) = item.as_str() {
                             running_models.push(s.to_string());
+                            running_model_states.push(RunningModelInfo {
+                                id: s.to_string(),
+                                state: "ready".to_string(),
+                            });
                         }
                     }
                 }
             }
         }
-    } else if managed_by_tonic {
-        running = true;
     }
+
+    let uptime_secs = if running && managed_by_tonic {
+        state
+            .router_started_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|started| (chrono::Utc::now() - started).num_seconds().max(0) as u64)
+    } else {
+        None
+    };
 
     RouterStatus {
         running,
         managed_by_tonic,
         endpoint_url,
         ui_url,
+        listen_host: host,
+        listen_port: port,
+        uptime_secs,
         binary_path,
         version,
         running_models,
+        running_model_states,
         config_path,
     }
 }
 
-pub async fn load_model(state: &AppState, model_id: &str) -> Result<String, String> {
+fn is_upstream_ready_status(status: u16, flexible: bool, ready: bool) -> bool {
+    ready && ((200..300).contains(&status) || flexible && matches!(status, 404 | 426))
+}
+
+fn is_transient_reload_error(status: u16, body: &str) -> bool {
+    if status < 500 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("group is shutting down") || lower.contains("reloading")
+}
+
+pub async fn load_model(state: &AppState, id: &str) -> Result<String, String> {
+    let token = tokio_util::sync::CancellationToken::new();
+    {
+        let mut loads = state.pending_loads.lock().map_err(|e| e.to_string())?;
+        if loads.contains_key(id) {
+            return Err("Already loading this model".into());
+        }
+        loads.insert(id.to_owned(), token.clone());
+    }
+    let result = tokio::select! {
+    _=token.cancelled()=>Err("Stopped waiting for model. llama-swap may finish loading it.".into()),
+    r=tokio::time::timeout(std::time::Duration::from_secs(195),wait_for_model(state,id))=>r.unwrap_or_else(|_|Err(format!("Timed out waiting for {id} after 195 seconds")))
+    };
+    state.pending_loads.lock().unwrap().remove(id);
+    result
+}
+async fn wait_for_model(state: &AppState, id: &str) -> Result<String, String> {
+    let owned = state.clone();
+    let key = id.to_owned();
+    let (endpoint, changed) = tokio::task::spawn_blocking(move || {
+        let _writer = owned.config_writer.lock().map_err(|e| e.to_string())?;
+        let config = make_config(&owned)?;
+        let entry = config.models.get(&key).ok_or_else(|| {
+            format!("{key} has no route. Check the installed backend and selected variant.")
+        })?;
+        let yaml = render_config(&config)?;
+        let changed = write_text_if_changed(&owned.config_yaml_path(), &yaml)?;
+        Ok::<_, String>((entry.check_endpoint.clone(), changed))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let (host, port) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (s.listen_host.clone(), s.listen_port)
     };
-    let _ = write_config_yaml(state);
-    // Hitting /upstream/<model>/health triggers llama-swap to load the model on demand
-    let url = format!("http://{}:{}/upstream/{}/health", host, port, model_id);
-    let resp = state
-        .http_client
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(180))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to reach llama-swap (is the router running?): {}", e))?;
-
-    if resp.status().is_success() || resp.status().as_u16() == 404 {
-        // 404 on /health still means the upstream server started and responded
-        Ok(format!("Model '{}' loaded", model_id))
-    } else {
-        let body = resp.text().await.unwrap_or_default();
-        Err(format!("Failed to load '{}': {}", model_id, body))
+    let flexible = matches!(endpoint.as_deref(), None | Some("none"));
+    let path = endpoint
+        .as_deref()
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or("/health");
+    let base = format!("http://{}:{port}", local_connect_host(&host));
+    let url = format!("{base}/upstream/{id}{path}");
+    let started = std::time::Instant::now();
+    let mut delay = 50;
+    let mut seen = false;
+    loop {
+        let resp = state
+            .http_client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let code = resp.status().as_u16();
+        let body = if code >= 400 {
+            resp.text().await.unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let router = get_router_status(state).await;
+        let entry = router.running_model_states.iter().find(|m| m.id == id);
+        let ready = entry.is_some_and(|m| m.state.eq_ignore_ascii_case("ready"));
+        if is_upstream_ready_status(code, flexible, ready) {
+            return Ok(format!(
+                "{id} ready in {} ms",
+                started.elapsed().as_millis()
+            ));
+        }
+        if router.running && seen && entry.is_none() {
+            return Err(format!("{id} exited before becoming ready"));
+        }
+        seen |= entry.is_some();
+        let reloading = started.elapsed().as_secs() < 6
+            && (is_transient_reload_error(code, &body) || code == 404 && changed);
+        if !reloading
+            && !matches!(code, 502 | 503)
+            && (code >= 400 && !(flexible && matches!(code, 404 | 426) && entry.is_some()))
+        {
+            return Err(format!(
+                "Failed to load {id} (HTTP {code}): {}",
+                body.chars().take(300).collect::<String>()
+            ));
+        }
+        if !seen && started.elapsed().as_secs() > 6 && router.running {
+            return Err(format!(
+                "{id} is missing from llama-swap. Check the active configuration."
+            ));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        delay = (delay * 2).min(500);
     }
 }
-
 pub async fn unload_model(state: &AppState, model_id: &str) -> Result<(), String> {
     let (host, port) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (s.listen_host.clone(), s.listen_port)
     };
-    let url = format!("http://{}:{}/api/models/unload/{}", host, port, model_id);
+    let url = format!(
+        "http://{}:{}/api/models/unload/{}",
+        local_connect_host(&host),
+        port,
+        model_id
+    );
     let resp = state
         .http_client
         .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .map_err(|e| format!("Failed to unload '{}': {}", model_id, e))?;
@@ -458,10 +1225,15 @@ pub async fn unload_all_models(state: &AppState) -> Result<(), String> {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (s.listen_host.clone(), s.listen_port)
     };
-    let url = format!("http://{}:{}/api/models/unload", host, port);
+    let url = format!(
+        "http://{}:{}/api/models/unload",
+        local_connect_host(&host),
+        port
+    );
     let resp = state
         .http_client
         .post(&url)
+        .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
         .map_err(|e| format!("Failed to unload all models: {}", e))?;
@@ -471,4 +1243,909 @@ pub async fn unload_all_models(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-use tauri::Manager;
+pub async fn test_model_inference(
+    state: &AppState,
+    model_id: &str,
+    prompt: &str,
+) -> Result<ModelTestResult, String> {
+    let (host, port) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.listen_host.clone(), s.listen_port)
+    };
+    let connect_host = local_connect_host(&host);
+    let owned = state.clone();
+    let model_task = tokio::task::spawn_blocking(move || scan_local_models(&owned))
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|m| m.id == model_id)
+        .map(|m| m.task)
+        .unwrap_or_else(|| "chat".to_string());
+
+    if model_task == "embed" {
+        let url = format!("http://{}:{}/v1/embeddings", connect_host, port);
+        let body = serde_json::json!({
+            "model": model_id,
+            "input": prompt
+        });
+        let started = std::time::Instant::now();
+        let resp = state
+            .http_client
+            .post(&url)
+            .json(&body)
+            .timeout(std::time::Duration::from_secs(195))
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach llama-swap: {}", e))?;
+
+        let status_code = resp.status().as_u16();
+        let text = resp.text().await.map_err(|e| e.to_string())?;
+        let latency_ms = started.elapsed().as_millis() as u64;
+        if status_code >= 400 {
+            return Err(format!("HTTP {}: {}", status_code, text));
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
+        let dims = parsed
+            .as_ref()
+            .and_then(|v| v.get("data")?.get(0)?.get("embedding")?.as_array())
+            .map(|a| a.len());
+        let prompt_tokens = parsed
+            .as_ref()
+            .and_then(|v| v.get("usage")?.get("prompt_tokens")?.as_u64());
+        let reply = match dims {
+            Some(d) => format!("Embedding vector generated ({} dimensions).", d),
+            None => text.chars().take(400).collect(),
+        };
+        return Ok(ModelTestResult {
+            model_id: model_id.to_string(),
+            latency_ms,
+            prompt_ms: None,
+            generation_ms: None,
+            status_code,
+            reply,
+            prompt_tokens,
+            completion_tokens: None,
+            tokens_per_sec: None,
+        });
+    }
+
+    let url = format!("http://{}:{}/v1/chat/completions", connect_host, port);
+    let body = serde_json::json!({
+        "model": model_id,
+        "messages": [
+            { "role": "user", "content": prompt }
+        ],
+        "max_tokens": 64,
+        "temperature": 0.2
+    });
+
+    let started = std::time::Instant::now();
+    let resp = state
+        .http_client
+        .post(&url)
+        .json(&body)
+        .timeout(std::time::Duration::from_secs(195))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach llama-swap: {}", e))?;
+
+    let status_code = resp.status().as_u16();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let latency_ms = started.elapsed().as_millis() as u64;
+
+    if status_code >= 400 {
+        return Err(format!("HTTP {}: {}", status_code, text));
+    }
+
+    let parsed = serde_json::from_str::<serde_json::Value>(&text).ok();
+    let reply = parsed
+        .as_ref()
+        .and_then(|v| {
+            v.get("choices")?
+                .get(0)?
+                .get("message")?
+                .get("content")?
+                .as_str()
+                .map(|s| s.trim().to_string())
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| text.chars().take(400).collect());
+
+    let prompt_tokens = parsed
+        .as_ref()
+        .and_then(|v| v.get("usage")?.get("prompt_tokens")?.as_u64());
+    let completion_tokens = parsed
+        .as_ref()
+        .and_then(|v| v.get("usage")?.get("completion_tokens")?.as_u64());
+    let tokens_per_sec = parsed
+        .as_ref()
+        .and_then(|v| v.get("timings")?.get("predicted_per_second")?.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0);
+
+    Ok(ModelTestResult {
+        model_id: model_id.to_string(),
+        latency_ms,
+        prompt_ms: parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/timings/prompt_ms")?.as_f64()),
+        generation_ms: parsed
+            .as_ref()
+            .and_then(|v| v.pointer("/timings/predicted_ms")?.as_f64()),
+        status_code,
+        reply,
+        prompt_tokens,
+        completion_tokens,
+        tokens_per_sec,
+    })
+}
+
+fn pick_onnx_file(files: &[PathBuf], prefix: &str) -> Option<PathBuf> {
+    let mut matches: Vec<&PathBuf> = files
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .map(|s| {
+                    let lower = s.to_string_lossy().to_ascii_lowercase();
+                    lower.ends_with(".onnx") && lower.starts_with(prefix)
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort_by(|a, b| {
+        let a_int8 = a
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase().contains(".int8."))
+            .unwrap_or(false);
+        let b_int8 = b
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase().contains(".int8."))
+            .unwrap_or(false);
+        b_int8.cmp(&a_int8).then_with(|| a.cmp(b))
+    });
+    Some(matches[0].clone())
+}
+
+/// Auto-detect CLI model flags for `sherpa-onnx-offline-websocket-server`
+/// from a local Sherpa-ONNX model directory. Skipped if the user already
+/// provided `--tokens` in `extra_args`.
+fn build_sherpa_onnx_model_args(model_dir: &Path, extra_args: &str) -> Vec<String> {
+    if extra_args.contains("--tokens") || !model_dir.is_dir() {
+        return Vec::new();
+    }
+
+    let entries: Vec<PathBuf> = fs::read_dir(model_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+
+    let mut args = Vec::new();
+    let tokens_path = model_dir.join("tokens.txt");
+    if tokens_path.is_file() {
+        args.push(format!("--tokens=\"{}\"", tokens_path.to_string_lossy()));
+    }
+
+    let dir_lower = model_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let encoder = pick_onnx_file(&entries, "encoder").or_else(|| {
+        entries
+            .iter()
+            .find(|p| {
+                let lower = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                lower.ends_with(".onnx") && lower.contains("encoder")
+            })
+            .cloned()
+    });
+    let decoder = pick_onnx_file(&entries, "decoder").or_else(|| {
+        entries
+            .iter()
+            .find(|p| {
+                let lower = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                lower.ends_with(".onnx") && lower.contains("decoder")
+            })
+            .cloned()
+    });
+    let joiner = pick_onnx_file(&entries, "joiner").or_else(|| {
+        entries
+            .iter()
+            .find(|p| {
+                let lower = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_default();
+                lower.ends_with(".onnx") && lower.contains("joiner")
+            })
+            .cloned()
+    });
+
+    if let (Some(enc), Some(dec), Some(joi)) = (encoder.as_ref(), decoder.as_ref(), joiner.as_ref())
+    {
+        args.push(format!("--encoder=\"{}\"", enc.to_string_lossy()));
+        args.push(format!("--decoder=\"{}\"", dec.to_string_lossy()));
+        args.push(format!("--joiner=\"{}\"", joi.to_string_lossy()));
+
+        let is_nemo_transducer = dir_lower.contains("parakeet")
+            || dir_lower.contains("ribbon")
+            || dir_lower.contains("nemo")
+            || dir_lower.contains("tdt")
+            || model_dir.join("bpe.vocab").is_file();
+        if is_nemo_transducer && !extra_args.contains("--model-type") {
+            args.push("--model-type=nemo_transducer".to_string());
+        }
+    } else if let (Some(enc), Some(dec)) = (encoder.as_ref(), decoder.as_ref()) {
+        args.push(format!("--whisper-encoder=\"{}\"", enc.to_string_lossy()));
+        args.push(format!("--whisper-decoder=\"{}\"", dec.to_string_lossy()));
+    } else if let Some(model) = pick_onnx_file(&entries, "model") {
+        if dir_lower.contains("sense-voice") || dir_lower.contains("sensevoice") {
+            args.push(format!(
+                "--sense-voice-model=\"{}\"",
+                model.to_string_lossy()
+            ));
+        } else if dir_lower.contains("paraformer") {
+            args.push(format!("--paraformer=\"{}\"", model.to_string_lossy()));
+        } else if dir_lower.contains("nemo") {
+            args.push(format!("--nemo-ctc-model=\"{}\"", model.to_string_lossy()));
+        }
+    }
+
+    args
+}
+
+fn has_cli_flag(extra_args: &str, flag: &str) -> bool {
+    let prefix = format!("{}=", flag);
+    extra_args
+        .split_whitespace()
+        .any(|tok| tok == flag || tok.starts_with(&prefix))
+}
+
+fn default_sherpa_num_threads_for_cpus(logical_cpus: usize) -> usize {
+    if logical_cpus >= 8 {
+        4
+    } else if logical_cpus >= 4 {
+        3
+    } else {
+        2
+    }
+}
+
+fn default_sherpa_num_threads() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    default_sherpa_num_threads_for_cpus(logical)
+}
+
+fn extract_cuda_major_from_variant(variant_id: Option<&str>) -> Option<&'static str> {
+    let v = variant_id?.to_ascii_lowercase();
+    if v.starts_with("cuda-13") || v.starts_with("cuda13") {
+        Some("13")
+    } else if v.starts_with("cuda-12") || v.starts_with("cuda12") {
+        Some("12")
+    } else {
+        None
+    }
+}
+
+fn find_dll_in_dirs(dirs: &[PathBuf], dll_name: &str) -> Option<PathBuf> {
+    for dir in dirs {
+        if dir.join(dll_name).is_file() {
+            return Some(dir.clone());
+        }
+    }
+    None
+}
+
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        a.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        a == b
+    }
+}
+
+fn collect_standard_windows_cuda_dirs(cuda_major: &str) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+        let bin = PathBuf::from(cuda_path).join("bin");
+        if bin.is_dir() {
+            dirs.push(bin);
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        // Standard NVIDIA CUDA Toolkit and cuDNN v9 install locations
+        let cuda_root = PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
+        if let Ok(entries) = fs::read_dir(&cuda_root) {
+            let prefix = format!("v{}.", cuda_major);
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with(&prefix) {
+                    let bin = entry.path().join("bin");
+                    if bin.is_dir() {
+                        dirs.push(bin);
+                    }
+                }
+            }
+        }
+        let cudnn_root = PathBuf::from(r"C:\Program Files\NVIDIA\CUDNN");
+        if let Ok(entries) = fs::read_dir(&cudnn_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                if name.starts_with("v9") {
+                    let bin_root = entry.path().join("bin");
+                    if bin_root.join("cudnn64_9.dll").is_file() {
+                        dirs.push(bin_root.clone());
+                    }
+                    if let Ok(sub_entries) = fs::read_dir(&bin_root) {
+                        for sub in sub_entries.flatten() {
+                            let sub_path = sub.path();
+                            if sub_path.is_dir() {
+                                if sub_path.join("cudnn64_9.dll").is_file() {
+                                    dirs.push(sub_path.clone());
+                                }
+                                let x64 = sub_path.join("x64");
+                                if x64.join("cudnn64_9.dll").is_file() {
+                                    dirs.push(x64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = cuda_major;
+
+    dirs
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SherpaCudaDllStatus {
+    pub cuda_major: &'static str,
+    pub has_cublas: bool,
+    pub has_cudnn: bool,
+    pub extra_dll_dirs: Vec<PathBuf>,
+}
+
+impl SherpaCudaDllStatus {
+    pub fn is_gpu_ready(&self) -> bool {
+        self.has_cublas && self.has_cudnn
+    }
+}
+
+fn inspect_sherpa_cuda_dlls_in_dirs(
+    bin_dir: Option<&Path>,
+    tonic_cuda_dirs: &[PathBuf],
+    system_path_dirs: &[PathBuf],
+    standard_cuda_dirs: &[PathBuf],
+    cuda_major: &'static str,
+) -> SherpaCudaDllStatus {
+    let cublas_dll = format!("cublasLt64_{}.dll", cuda_major);
+    let cudnn_dll = "cudnn64_9.dll";
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(bd) = bin_dir {
+        search_dirs.push(bd.to_path_buf());
+    }
+    search_dirs.extend_from_slice(tonic_cuda_dirs);
+    search_dirs.extend_from_slice(system_path_dirs);
+    search_dirs.extend_from_slice(standard_cuda_dirs);
+
+    let cublas_dir = find_dll_in_dirs(&search_dirs, &cublas_dll);
+    let cudnn_dir = find_dll_in_dirs(&search_dirs, cudnn_dll);
+
+    let mut extra_dll_dirs = Vec::new();
+    if let (Some(c_dir), Some(d_dir)) = (&cublas_dir, &cudnn_dir) {
+        for dir in [c_dir, d_dir] {
+            let is_bin_dir = bin_dir.map(|b| paths_equal(b, dir)).unwrap_or(false);
+            let already_on_path = system_path_dirs.iter().any(|p| paths_equal(p, dir));
+            if !is_bin_dir
+                && !already_on_path
+                && !extra_dll_dirs.iter().any(|e: &PathBuf| paths_equal(e, dir))
+            {
+                extra_dll_dirs.push(dir.clone());
+            }
+        }
+    }
+
+    SherpaCudaDllStatus {
+        cuda_major,
+        has_cublas: cublas_dir.is_some(),
+        has_cudnn: cudnn_dir.is_some(),
+        extra_dll_dirs,
+    }
+}
+
+/// Inspect whether CUDA + cuDNN 9 runtime DLLs are available for a Sherpa-ONNX CUDA variant.
+/// Returns `None` for non-CUDA variants (e.g. `cpu`).
+pub fn inspect_sherpa_cuda_dlls(
+    state: &AppState,
+    bin_dir: Option<&Path>,
+    variant_id: Option<&str>,
+) -> Option<SherpaCudaDllStatus> {
+    let cuda_major = extract_cuda_major_from_variant(variant_id)?;
+    let tonic_cuda_dirs = find_installed_cuda_runtime_dirs(state, cuda_major);
+    let system_path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    let standard_cuda_dirs = collect_standard_windows_cuda_dirs(cuda_major);
+
+    Some(inspect_sherpa_cuda_dlls_in_dirs(
+        bin_dir,
+        &tonic_cuda_dirs,
+        &system_path_dirs,
+        &standard_cuda_dirs,
+        cuda_major,
+    ))
+}
+
+/// Resolve whether CUDA + cuDNN 9 runtime DLLs are available for a Sherpa-ONNX CUDA build,
+/// returning any extra directories that need to be prepended to `PATH` when launching it.
+#[cfg(test)]
+fn resolve_sherpa_cuda_dll_dirs(
+    bin_dir: Option<&Path>,
+    tonic_cuda_dirs: &[PathBuf],
+    system_path_dirs: &[PathBuf],
+    standard_cuda_dirs: &[PathBuf],
+    cuda_major: &'static str,
+) -> Option<Vec<PathBuf>> {
+    let status = inspect_sherpa_cuda_dlls_in_dirs(
+        bin_dir,
+        tonic_cuda_dirs,
+        system_path_dirs,
+        standard_cuda_dirs,
+        cuda_major,
+    );
+    if status.is_gpu_ready() {
+        Some(status.extra_dll_dirs)
+    } else {
+        None
+    }
+}
+
+/// Build runtime performance & execution-provider arguments for `sherpa-onnx-offline-websocket-server`,
+/// plus any extra DLL directories to prepend to `PATH` inside `tonic-sherpa`.
+fn build_sherpa_onnx_runtime_args(
+    state: &AppState,
+    bin_path: &Path,
+    variant_id: Option<&str>,
+    extra_args: &str,
+) -> (Vec<String>, Vec<PathBuf>) {
+    let mut args = Vec::new();
+    let mut extra_dll_dirs = Vec::new();
+
+    if !has_cli_flag(extra_args, "--num-threads") {
+        args.push(format!("--num-threads={}", default_sherpa_num_threads()));
+    }
+    if !has_cli_flag(extra_args, "--num-work-threads") {
+        args.push("--num-work-threads=1".to_string());
+    }
+
+    let user_set_provider = has_cli_flag(extra_args, "--provider");
+    if let Some(status) = inspect_sherpa_cuda_dlls(state, bin_path.parent(), variant_id) {
+        if status.is_gpu_ready() {
+            if !user_set_provider {
+                args.push("--provider=cuda".to_string());
+            }
+            extra_dll_dirs = status.extra_dll_dirs;
+        } else if !user_set_provider {
+            // Avoid wasting startup time attempting to load onnxruntime_providers_cuda.dll
+            // when CUDA / cuDNN 9 DLLs are unavailable.
+            args.push("--provider=cpu".to_string());
+        }
+    }
+
+    (args, extra_dll_dirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_models() -> Vec<(String, String, String)> {
+        vec![
+            ("qwen-7b".into(), "chat".into(), "auto".into()),
+            ("llava-7b".into(), "vision".into(), "auto".into()),
+            ("bge-embed".into(), "embed".into(), "auto".into()),
+            ("whisper-base".into(), "audio".into(), "auto".into()),
+            ("flux-dev".into(), "image".into(), "auto".into()),
+        ]
+    }
+
+    #[test]
+    fn single_mode_all_auto_produces_empty_groups() {
+        let groups = build_groups_map("single", &sample_models());
+        assert!(groups.is_empty());
+    }
+
+    #[test]
+    fn single_mode_honors_coexist_and_exclusive_overrides() {
+        let models = vec![
+            ("qwen-7b".into(), "chat".into(), "auto".into()),
+            ("bge-embed".into(), "embed".into(), "coexist".into()),
+            ("llama-70b".into(), "chat".into(), "exclusive".into()),
+        ];
+        let groups = build_groups_map("single", &models);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups.get("pinned"),
+            Some(&SwapGroupEntry {
+                swap: false,
+                exclusive: false,
+                persistent: true,
+                members: vec!["bge-embed".into()],
+            })
+        );
+        assert_eq!(
+            groups.get("exclusive"),
+            Some(&SwapGroupEntry {
+                swap: true,
+                exclusive: true,
+                persistent: false,
+                members: vec!["llama-70b".into()],
+            })
+        );
+    }
+
+    #[test]
+    fn by_task_mode_partitions_non_exclusive_categories() {
+        let groups = build_groups_map("byTask", &sample_models());
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups["chat"].members, vec!["qwen-7b", "llava-7b"]);
+        assert!(groups["chat"].swap);
+        assert!(!groups["chat"].exclusive);
+        assert!(!groups["embed"].swap);
+        assert!(!groups["embed"].exclusive);
+        assert!(groups["audio"].swap);
+        assert!(!groups["audio"].exclusive);
+        assert!(groups["image"].swap);
+        assert!(!groups["image"].exclusive);
+    }
+
+    #[test]
+    fn concurrent_mode_groups_auto_together_and_respects_overrides() {
+        let models = vec![
+            ("qwen-7b".into(), "chat".into(), "auto".into()),
+            ("whisper-base".into(), "audio".into(), "auto".into()),
+            ("bge-embed".into(), "embed".into(), "coexist".into()),
+            ("llama-70b".into(), "chat".into(), "exclusive".into()),
+        ];
+        let groups = build_groups_map("concurrent", &models);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(
+            groups["concurrent"],
+            SwapGroupEntry {
+                swap: false,
+                exclusive: false,
+                persistent: false,
+                members: vec!["qwen-7b".into(), "whisper-base".into()],
+            }
+        );
+        assert!(groups["pinned"].persistent);
+        assert!(groups["exclusive"].exclusive);
+    }
+
+    #[test]
+    fn write_text_if_changed_skips_identical_writes() {
+        let dir =
+            std::env::temp_dir().join(format!("tonic-llama-swap-test-{}", std::process::id()));
+        let path = dir.join("llama-swap-config.yaml");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(write_text_if_changed(&path, "models: {}\n"), Ok(true));
+        assert_eq!(write_text_if_changed(&path, "models: {}\n"), Ok(false));
+        assert_eq!(
+            write_text_if_changed(&path, "models:\n  a:\n    cmd: echo\n"),
+            Ok(true)
+        );
+        assert_eq!(
+            write_text_if_changed(&path, "models:\n  a:\n    cmd: echo\n"),
+            Ok(false)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_transient_group_shutdown_error() {
+        let payload = r#"{"src":"llama-swap","error":{"message":"unspecific error: group is shutting down","type":"server_error","param":null,"code":"internal_error"}}"#;
+        assert!(is_transient_reload_error(500, payload));
+        assert!(!is_transient_reload_error(400, payload));
+        assert!(!is_transient_reload_error(
+            500,
+            r#"{"error":{"message":"model file not found"}}"#
+        ));
+    }
+
+    #[test]
+    fn upstream_ready_status_accepts_2xx_404_and_426() {
+        assert!(!is_upstream_ready_status(404, false, true));
+        assert!(!is_upstream_ready_status(200, true, false));
+        assert!(is_upstream_ready_status(200, true, true));
+        assert!(is_upstream_ready_status(204, true, true));
+        assert!(is_upstream_ready_status(404, true, true));
+        assert!(is_upstream_ready_status(426, true, true));
+        assert!(!is_upstream_ready_status(500, true, true));
+        assert!(!is_upstream_ready_status(502, true, true));
+        assert!(!is_upstream_ready_status(503, true, true));
+    }
+
+    #[test]
+    fn builds_sherpa_onnx_nemo_transducer_args_for_ribbon_dir() {
+        let dir = std::env::temp_dir()
+            .join(format!("tonic-sherpa-test-{}", std::process::id()))
+            .join("sherpa-onnx-ribbon-1-int8");
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+        fs::create_dir_all(&dir).unwrap();
+        for f in [
+            "encoder.int8.onnx",
+            "decoder.int8.onnx",
+            "joiner.int8.onnx",
+            "tokens.txt",
+            "bpe.vocab",
+        ] {
+            fs::write(dir.join(f), b"stub").unwrap();
+        }
+
+        let args = build_sherpa_onnx_model_args(&dir, "");
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--tokens=\"") && a.ends_with("tokens.txt\"")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--encoder=\"") && a.ends_with("encoder.int8.onnx\"")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--decoder=\"") && a.ends_with("decoder.int8.onnx\"")));
+        assert!(args
+            .iter()
+            .any(|a| a.starts_with("--joiner=\"") && a.ends_with("joiner.int8.onnx\"")));
+        assert!(args.iter().any(|a| a == "--model-type=nemo_transducer"));
+
+        // Respect manual --tokens override in extra_args
+        assert!(build_sherpa_onnx_model_args(&dir, "--tokens=custom.txt").is_empty());
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn builds_whisper_server_cmd_with_openai_inference_path() {
+        let cmd = build_whisper_server_cmd("whisper-server.exe", "model.bin", "");
+        assert_eq!(
+            cmd,
+            "\"whisper-server.exe\" --port ${PORT} -m \"model.bin\" --inference-path /v1/audio/transcriptions"
+        );
+
+        let custom = build_whisper_server_cmd(
+            "whisper-server.exe",
+            "model.bin",
+            "--inference-path /inference --convert",
+        );
+        assert_eq!(
+            custom,
+            "\"whisper-server.exe\" --port ${PORT} -m \"model.bin\" --inference-path /inference --convert"
+        );
+    }
+
+    #[test]
+    fn builds_windows_startup_command_without_unc_prefix() {
+        assert_eq!(
+            build_windows_startup_command(Path::new(r"C:\Program Files\Tonic\tonic.exe")),
+            "\"C:\\Program Files\\Tonic\\tonic.exe\" --start-router"
+        );
+        assert_eq!(
+            build_windows_startup_command(Path::new(
+                r"\\?\C:\Users\me\AppData\Local\Tonic\tonic.exe"
+            )),
+            "\"C:\\Users\\me\\AppData\\Local\\Tonic\\tonic.exe\" --start-router"
+        );
+    }
+
+    #[test]
+    fn builds_hooks_only_when_preload_models_exist() {
+        assert_eq!(build_hooks(vec![]), None);
+        let hooks = build_hooks(vec!["sherpa-onnx-ribbon-1-int8".into()]).unwrap();
+        let yaml = serde_yaml::to_string(&hooks).unwrap();
+        assert!(yaml.contains("on_startup:"));
+        assert!(yaml.contains("preload:"));
+        assert!(yaml.contains("- sherpa-onnx-ribbon-1-int8"));
+    }
+
+    #[test]
+    fn resolves_sherpa_cuda_dll_dirs_only_when_both_cublas_and_cudnn_exist() {
+        let base =
+            std::env::temp_dir().join(format!("tonic-sherpa-cuda-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join("sherpa");
+        let llama_cuda_dir = base.join("llama-cuda13");
+        let cudnn_dir = base.join("cudnn9");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&llama_cuda_dir).unwrap();
+        fs::create_dir_all(&cudnn_dir).unwrap();
+
+        // Missing both -> None
+        assert!(resolve_sherpa_cuda_dll_dirs(
+            Some(&bin_dir),
+            std::slice::from_ref(&llama_cuda_dir),
+            &[],
+            std::slice::from_ref(&cudnn_dir),
+            "13"
+        )
+        .is_none());
+
+        // Only cublasLt64_13.dll without cudnn64_9.dll -> None
+        fs::write(llama_cuda_dir.join("cublasLt64_13.dll"), b"stub").unwrap();
+        assert!(resolve_sherpa_cuda_dll_dirs(
+            Some(&bin_dir),
+            std::slice::from_ref(&llama_cuda_dir),
+            &[],
+            std::slice::from_ref(&cudnn_dir),
+            "13"
+        )
+        .is_none());
+
+        // Both present -> returns both extra dirs (excluding bin_dir and system PATH dirs)
+        fs::write(cudnn_dir.join("cudnn64_9.dll"), b"stub").unwrap();
+        let dirs = resolve_sherpa_cuda_dll_dirs(
+            Some(&bin_dir),
+            std::slice::from_ref(&llama_cuda_dir),
+            std::slice::from_ref(&cudnn_dir),
+            &[],
+            "13",
+        )
+        .unwrap();
+        assert_eq!(dirs, vec![llama_cuda_dir.clone()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sherpa_cli_flag_and_thread_defaults_work() {
+        assert!(has_cli_flag(
+            "--num-threads=6 --debug=true",
+            "--num-threads"
+        ));
+        assert!(has_cli_flag("--provider cuda", "--provider"));
+        assert!(!has_cli_flag("--num-work-threads=2", "--num-threads"));
+        assert_eq!(default_sherpa_num_threads_for_cpus(2), 2);
+        assert_eq!(default_sherpa_num_threads_for_cpus(6), 3);
+        assert_eq!(default_sherpa_num_threads_for_cpus(14), 4);
+        assert_eq!(extract_cuda_major_from_variant(Some("cuda-13")), Some("13"));
+        assert_eq!(extract_cuda_major_from_variant(Some("cuda-12")), Some("12"));
+        assert_eq!(extract_cuda_major_from_variant(Some("cpu")), None);
+    }
+
+    #[test]
+    fn classifies_http_log_levels_and_drains_chunked_lines() {
+        assert_eq!(classify_log_level("[INFO] llama-swap listening"), "info");
+        assert_eq!(
+            classify_log_level("llm_load_tensors: offloading 32 layers"),
+            "info"
+        );
+        assert_eq!(classify_log_level("[WARN] metrics: missing json"), "warn");
+        assert_eq!(classify_log_level("[ERROR] failed to start"), "error");
+        assert_eq!(
+            classify_log_level("CUDA out of memory while allocating"),
+            "error"
+        );
+        assert_eq!(classify_log_level("0.00.002.907 I srv ready"), "info");
+        assert_eq!(classify_log_level("0.00.002.907 W srv slow"), "warn");
+        assert_eq!(classify_log_level("0.00.002.907 E srv crash"), "error");
+        assert_eq!(local_connect_host("0.0.0.0"), "127.0.0.1");
+        assert_eq!(local_connect_host("::"), "127.0.0.1");
+        assert_eq!(local_connect_host("127.0.0.1"), "127.0.0.1");
+
+        let mut buf = b"[INFO] line one\r\n\n[WARN] par".to_vec();
+        assert_eq!(
+            drain_complete_log_lines(&mut buf),
+            vec!["[INFO] line one".to_string()]
+        );
+        buf.extend_from_slice(b"tial line\n");
+        assert_eq!(
+            drain_complete_log_lines(&mut buf),
+            vec!["[WARN] partial line".to_string()]
+        );
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn builds_llama_server_cmd_with_fit_kv_and_mmproj() {
+        let tmp =
+            std::env::temp_dir().join(format!("tonic-mmproj-test-{}.gguf", std::process::id()));
+        fs::write(&tmp, b"stub").unwrap();
+
+        let base_model = crate::models::LocalModel {
+            id: "demo-vl".into(),
+            name: "demo-vl".into(),
+            file_path: "C:\\models\\demo-vl.gguf".into(),
+            size_bytes: 1_000_000,
+            backend_id: "llama.cpp".into(),
+            task: "vision".into(),
+            quantization: Some("Q4_K_M".into()),
+            format: "GGUF".into(),
+            source_dir: "C:\\models".into(),
+            favorite: false,
+            variant_id: None,
+            parallel_slots: Some(2),
+            ctx_size: Some(16384),
+            gpu_layers: None,
+            gpu_fit_mode: "auto".into(),
+            kv_cache_preset: Some("q8_0".into()),
+            mmproj_path: None,
+            detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
+            detected_mmproj_size_bytes: 4,
+            available_mmproj_files: Vec::new(),
+            gguf_meta: None,
+            extra_args: String::new(),
+            ttl_secs: None,
+            custom_cmd: None,
+            concurrency: "auto".into(),
+            preload_on_start: false,
+            has_installed_backend: true,
+            routable: true,
+            backend_note: None,
+        };
+
+        let modern_caps = crate::backends::BackendCliCaps {
+            supports_fit: true,
+            supports_fa_value: true,
+            supports_kv_quant: true,
+            supports_mmproj: true,
+            tuning: 0,
+        };
+        let cmd = build_llama_server_cmd("C:\\bin\\llama-server.exe", &base_model, modern_caps);
+        assert!(cmd.contains("--fit on"));
+        assert!(cmd.contains("-fa on"));
+        assert!(cmd.contains("-ctk q8_0"));
+        assert!(cmd.contains("-ctv q8_0"));
+        assert!(cmd.contains(&format!("--mmproj \"{}\"", tmp.to_string_lossy())));
+
+        // Legacy binary without --fit and with boolean -fa
+        let legacy_caps = crate::backends::BackendCliCaps {
+            supports_fit: false,
+            supports_fa_value: false,
+            supports_kv_quant: true,
+            supports_mmproj: true,
+            tuning: 0,
+        };
+        let legacy_cmd =
+            build_llama_server_cmd("C:\\bin\\llama-server.exe", &base_model, legacy_caps);
+        assert!(!legacy_cmd.contains("--fit"));
+        assert!(legacy_cmd.contains(" -fa "));
+        assert!(!legacy_cmd.contains("-fa on"));
+
+        // Manual gpu_layers disables --fit, and duplicate extra_args skip emitted flags
+        let mut manual = base_model.clone();
+        manual.gpu_layers = Some(32);
+        manual.extra_args = "-ctk q4_0 --mmproj \"C:\\other.gguf\"".into();
+        let manual_cmd = build_llama_server_cmd("C:\\bin\\llama-server.exe", &manual, modern_caps);
+        assert!(!manual_cmd.contains("--fit"));
+        assert!(manual_cmd.contains("-ngl 32"));
+        assert!(!manual_cmd.contains("-ctk q8_0"));
+        assert!(manual_cmd.contains("-ctv q8_0"));
+        assert!(!manual_cmd.contains(&tmp.to_string_lossy().to_string()));
+
+        let _ = fs::remove_file(&tmp);
+    }
+}

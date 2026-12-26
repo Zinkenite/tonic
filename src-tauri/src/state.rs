@@ -1,13 +1,26 @@
-use chrono::{DateTime, Utc};
+use crate::persistence::{load_json, save_json};
+use chrono::{DateTime, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use sysinfo::System;
 use tokio::process::Child;
 
 pub const MAX_LOG_LINES: usize = 500;
+
+fn default_concurrency_mode() -> String {
+    "single".to_string()
+}
+
+fn default_auto_check_updates() -> bool {
+    true
+}
+
+fn default_mcp_port() -> u16 {
+    18080
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,8 +33,26 @@ pub struct AppSettings {
     pub listen_port: u16,
     pub default_ttl_secs: u32,
     pub auto_start_router: bool,
+    #[serde(default)]
+    pub session_only: bool,
+    #[serde(default)]
+    pub preferred_variants: HashMap<String, String>,
+    #[serde(default)]
+    pub start_router_on_windows_startup: bool,
     pub hf_token: String,
     pub show_technical_details: bool,
+    #[serde(default = "default_concurrency_mode")]
+    pub concurrency_mode: String,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub skipped_update_version: Option<String>,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_token: String,
 }
 
 impl Default for AppSettings {
@@ -44,8 +75,17 @@ impl Default for AppSettings {
             listen_port: 8080,
             default_ttl_secs: 300,
             auto_start_router: false,
+            session_only: false,
+            preferred_variants: Default::default(),
+            start_router_on_windows_startup: false,
             hf_token: String::new(),
             show_technical_details: false,
+            concurrency_mode: default_concurrency_mode(),
+            auto_check_updates: default_auto_check_updates(),
+            skipped_update_version: None,
+            mcp_enabled: false,
+            mcp_port: default_mcp_port(),
+            mcp_token: String::new(),
         }
     }
 }
@@ -57,12 +97,23 @@ pub struct ModelOverride {
     pub favorite: bool,
     pub backend_id: Option<String>,
     pub variant_id: Option<String>,
+    pub parallel_slots: Option<u32>,
     pub ctx_size: Option<u32>,
     pub gpu_layers: Option<i32>,
     pub extra_args: String,
     pub ttl_secs: Option<u32>,
     pub custom_cmd: Option<String>,
     pub task: Option<String>,
+    #[serde(default)]
+    pub concurrency: Option<String>,
+    #[serde(default)]
+    pub preload_on_start: bool,
+    #[serde(default)]
+    pub gpu_fit_mode: Option<String>,
+    #[serde(default)]
+    pub kv_cache_preset: Option<String>,
+    #[serde(default)]
+    pub mmproj_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,7 +178,28 @@ pub struct ReleaseAssetInfo {
     pub size: u64,
 }
 
-pub struct AppState {
+pub struct ExternalLogStream {
+    pub base_url: String,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+#[derive(Clone)]
+pub struct AppState(Arc<SharedState>);
+impl std::ops::Deref for AppState {
+    type Target = SharedState;
+    fn deref(&self) -> &SharedState {
+        &self.0
+    }
+}
+pub struct SharedState {
+    pub pending_loads: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    pub lifecycle: tokio::sync::Mutex<()>,
+    pub config_writer: Mutex<()>,
+    pub inventory: Mutex<Option<crate::models::Inventory>>,
+    pub snapshots: tokio::sync::Mutex<Option<(std::time::Instant, crate::monitor::SystemSnapshot)>>,
+    pub summaries: Mutex<crate::chat::SummaryIndex>,
+    pub last_process_refresh: Mutex<Option<std::time::Instant>>,
+    pub storage_cache: Mutex<Option<(String, std::time::Instant, crate::monitor::DiskStorageInfo)>>,
     pub config_dir: PathBuf,
     pub settings: Mutex<AppSettings>,
     pub model_overrides: Mutex<HashMap<String, ModelOverride>>,
@@ -136,8 +208,19 @@ pub struct AppState {
     pub release_cache: Mutex<HashMap<String, CachedReleaseInfo>>,
     pub logs: Mutex<VecDeque<LogLine>>,
     pub router_child: tokio::sync::Mutex<Option<Child>>,
-    pub active_downloads: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub router_started_at: Mutex<Option<DateTime<Utc>>>,
+    pub external_log_stream: tokio::sync::Mutex<Option<ExternalLogStream>>,
+    pub active_downloads: crate::downloads::Registry,
+    pub active_chat_streams: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+    pub model_capabilities_cache:
+        Mutex<HashMap<String, (std::time::Instant, crate::capabilities::ModelCapabilities)>>,
+    pub cli_caps_cache: Mutex<HashMap<(String, u64, u64), crate::backends::BackendCliCaps>>,
+    pub sys: Mutex<System>,
+    pub cached_static_gpus: Mutex<Option<Vec<crate::monitor::GpuInfo>>>,
     pub http_client: reqwest::Client,
+    pub updater: crate::updater::UpdaterRuntime,
+    pub mcp: crate::mcp::McpRuntime,
+    pub download_statuses: Mutex<HashMap<String, DownloadProgressEvent>>,
 }
 
 impl AppState {
@@ -145,25 +228,45 @@ impl AppState {
         let config_dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Tonic");
-        let _ = fs::create_dir_all(&config_dir);
+        Self::in_dir(config_dir)
+    }
+    pub fn in_dir(config_dir: PathBuf) -> Self {
+        let mut warnings = Vec::new();
 
-        let settings: AppSettings = load_json(&config_dir.join("settings.json")).unwrap_or_default();
+        let settings: AppSettings = load_json(&config_dir.join("settings.json"), &mut warnings);
         let _ = fs::create_dir_all(&settings.models_dir);
         let _ = fs::create_dir_all(&settings.backends_dir);
 
         let model_overrides: HashMap<String, ModelOverride> =
-            load_json(&config_dir.join("models.json")).unwrap_or_default();
+            load_json(&config_dir.join("models.json"), &mut warnings);
         let installed_backends: HashMap<String, InstalledBackendRecord> =
-            load_json(&config_dir.join("installed_backends.json")).unwrap_or_default();
+            load_json(&config_dir.join("installed_backends.json"), &mut warnings);
         let custom_backends: Vec<CustomBackend> =
-            load_json(&config_dir.join("custom_backends.json")).unwrap_or_default();
+            load_json(&config_dir.join("custom_backends.json"), &mut warnings);
 
         let http_client = reqwest::Client::builder()
-            .user_agent("Tonic/0.1.0 (https://github.com/tonic-local)")
+            .user_agent(concat!(
+                "Tonic/",
+                env!("CARGO_PKG_VERSION"),
+                " (https://github.com/Zinkenite/tonic)"
+            ))
             .build()
             .expect("Failed to create HTTP client");
 
-        Self {
+        // Avoid System::new_all() here so startup (including `--start-router`) does not
+        // synchronously enumerate all OS processes, disks, and hardware before opening.
+        let mut sys = System::new();
+        sys.refresh_cpu_usage();
+
+        let state = Self(Arc::new(SharedState {
+            pending_loads: Default::default(),
+            lifecycle: Default::default(),
+            config_writer: Default::default(),
+            inventory: Default::default(),
+            snapshots: Default::default(),
+            summaries: Default::default(),
+            last_process_refresh: Default::default(),
+            storage_cache: Default::default(),
             config_dir,
             settings: Mutex::new(settings),
             model_overrides: Mutex::new(model_overrides),
@@ -172,38 +275,45 @@ impl AppState {
             release_cache: Mutex::new(HashMap::new()),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
             router_child: tokio::sync::Mutex::new(None),
-            active_downloads: Mutex::new(HashMap::new()),
+            router_started_at: Mutex::new(None),
+            external_log_stream: tokio::sync::Mutex::new(None),
+            active_downloads: Default::default(),
+            active_chat_streams: Mutex::new(HashMap::new()),
+            model_capabilities_cache: Mutex::new(HashMap::new()),
+            cli_caps_cache: Mutex::new(HashMap::new()),
+            sys: Mutex::new(sys),
+            cached_static_gpus: Mutex::new(None),
             http_client,
+            updater: Default::default(),
+            mcp: Default::default(),
+            download_statuses: Mutex::new(HashMap::new()),
+        }));
+        for warning in warnings {
+            state.push_log("warn", warning);
         }
+        state
     }
 
     pub fn config_yaml_path(&self) -> PathBuf {
         self.config_dir.join("llama-swap-config.yaml")
     }
 
-    pub fn save_settings(&self) -> Result<(), String> {
-        let settings = self.settings.lock().map_err(|e| e.to_string())?;
-        save_json(&self.config_dir.join("settings.json"), &*settings)
+    pub fn update<T: Clone + Serialize>(
+        &self,
+        store: &Mutex<T>,
+        filename: &str,
+        change: impl FnOnce(&mut T),
+    ) -> Result<T, String> {
+        let mut guard = store.lock().map_err(|e| e.to_string())?;
+        let mut next = guard.clone();
+        change(&mut next);
+        save_json(&self.config_dir.join(filename), &next)?;
+        *guard = next.clone();
+        Ok(next)
     }
-
-    pub fn save_model_overrides(&self) -> Result<(), String> {
-        let overrides = self.model_overrides.lock().map_err(|e| e.to_string())?;
-        save_json(&self.config_dir.join("models.json"), &*overrides)
-    }
-
-    pub fn save_installed_backends(&self) -> Result<(), String> {
-        let installed = self.installed_backends.lock().map_err(|e| e.to_string())?;
-        save_json(&self.config_dir.join("installed_backends.json"), &*installed)
-    }
-
-    pub fn save_custom_backends(&self) -> Result<(), String> {
-        let custom = self.custom_backends.lock().map_err(|e| e.to_string())?;
-        save_json(&self.config_dir.join("custom_backends.json"), &*custom)
-    }
-
     pub fn push_log(&self, level: &str, message: impl Into<String>) -> LogLine {
         let line = LogLine {
-            timestamp: Utc::now().format("%H:%M:%S").to_string(),
+            timestamp: Local::now().format("%H:%M:%S").to_string(),
             level: level.to_string(),
             message: message.into(),
         };
@@ -215,17 +325,4 @@ impl AppState {
         }
         line
     }
-}
-
-fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
-    let data = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&data).ok()
-}
-
-fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())
 }

@@ -2,74 +2,97 @@ import React, { useMemo, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   ExternalLink,
   FolderOpen,
   HardDrive,
+  Info,
   LayoutGrid,
   List,
+  Pencil,
   Plus,
   RefreshCw,
   Scale,
+  Search,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
+import { ConfirmDialog } from "./ConfirmDialog";
 import { Select } from "./Select";
 import {
   formatBytes,
+  formatEta,
+  formatSpeed,
   type BackendCardView,
   type BackendVariantView,
   type BackendsPayload,
   type CustomBackend,
-  type DownloadProgressEvent,
   type SystemSnapshot,
+  type TrackedDownload,
 } from "../types";
 
 interface BackendsViewProps {
+  preferredVariants: Record<string,string>;
+  onDefault: (backend: string, variant: string) => void;
+  onProbe: (backend: string, variant: string) => void;
   backends: BackendsPayload | null;
   loading: boolean;
   system: SystemSnapshot | null;
-  downloads: Record<string, DownloadProgressEvent>;
+  downloads: Record<string, TrackedDownload>;
   showTechnicalDetails: boolean;
   onToggleTechnicalDetails: (val: boolean) => void;
   onRefresh: () => void;
   onInstallVariant: (backendId: string, variantId: string) => void;
-  onUninstallVariant: (backendId: string, variantId: string) => void;
+  onUninstallVariant: (backendId: string, variantId: string) => Promise<void>;
+  onCancelDownload: (id: string) => void;
   onAddCustomBackend: (backend: CustomBackend) => Promise<void>;
   onRemoveCustomBackend: (backendId: string) => Promise<void>;
   onOpenFolder: (path: string) => void;
 }
 
 type BackendFilter = "all" | "installed" | "available" | "updates" | "custom";
-type CategoryFilter = "all" | "llm" | "audio" | "image" | "router";
+type CategoryFilter = "all" | "router" | "llm" | "audio" | "image";
 type SortMode = "recommended" | "name" | "variants";
 
 const CATEGORY_META: Record<
   string,
   { title: string; subtitle: string; order: number }
 > = {
+  router: {
+    title: "MODEL ROUTER (CORE)",
+    subtitle:
+      "Required unified OpenAI/Anthropic proxy and on-demand hot-swapper powering Tonic.",
+    order: 0,
+  },
   llm: {
     title: "LLMS & TEXT",
     subtitle: "Chat, completion, embedding, vision, and reranking engines.",
-    order: 0,
+    order: 1,
   },
   audio: {
     title: "AUDIO & SPEECH",
     subtitle: "Speech-to-text recognition and neural voice synthesis engines.",
-    order: 1,
+    order: 2,
   },
   image: {
     title: "IMAGE GENERATION",
     subtitle: "Native local diffusion and image synthesis runtimes.",
-    order: 2,
-  },
-  router: {
-    title: "MODEL ROUTER",
-    subtitle: "Unified OpenAI/Anthropic proxy and on-demand hot-swapper.",
     order: 3,
   },
+};
+
+const EMPTY_CUSTOM_FORM = {
+  id: "",
+  name: "",
+  category: "llm",
+  executablePath: "",
+  argsTemplate: "--port {port} --model {model}",
+  checkEndpoint: "/health",
+  supportedExtensions: ".onnx, .gguf",
+  description: "",
 };
 
 export const BackendsView: React.FC<BackendsViewProps> = ({
@@ -79,67 +102,138 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
   downloads,
   showTechnicalDetails,
   onToggleTechnicalDetails,
-  onRefresh,
+  onRefresh, preferredVariants, onDefault, onProbe,
   onInstallVariant,
   onUninstallVariant,
+  onCancelDownload,
   onAddCustomBackend,
   onRemoveCustomBackend,
   onOpenFolder,
 }) => {
   const [filter, setFilter] = useState<BackendFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilter>("all");
+  const [searchQuery, setSearchQuery] = useState("");
   const [sortBy, setSortBy] = useState<SortMode>("recommended");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
   const [selectedVariants, setSelectedVariants] = useState<
     Record<string, string>
   >({});
+
   const [showCustomModal, setShowCustomModal] = useState(false);
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [customForm, setCustomForm] = useState(EMPTY_CUSTOM_FORM);
 
-  const [customForm, setCustomForm] = useState({
-    name: "",
-    category: "llm",
-    executablePath: "",
-    argsTemplate: "--port {port} --model {model}",
-    checkEndpoint: "/health",
-    supportedExtensions: ".onnx,.gguf",
-    description: "",
-  });
+  // Confirm dialogs for destructive removals
+  const [uninstallTarget, setUninstallTarget] = useState<{
+    backendId: string;
+    backendName: string;
+    variantId: string;
+    variantLabel: string;
+  } | null>(null);
+  const [removeCustomTarget, setRemoveCustomTarget] =
+    useState<CustomBackend | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
-  const primaryGpuVendor = system?.gpus[0]?.vendor ?? null;
+  const primaryGpu = system?.gpus[0] ?? null;
+  const primaryGpuVendor = primaryGpu?.vendor ?? null;
+
+  const parseVersionTuple = (
+    raw: string | null | undefined
+  ): [number, number] | null => {
+    if (!raw) return null;
+    const match = raw.match(/(\d+)(?:\.(\d+))?/);
+    if (!match) return null;
+    return [Number(match[1]), Number(match[2] ?? "0")];
+  };
+
+  const compareVersionTuple = (
+    a: [number, number],
+    b: [number, number]
+  ): number => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]);
+
+  const extractVariantCudaVersion = (
+    variant: BackendVariantView
+  ): [number, number] | null => {
+    const match = variant.id.toLowerCase().match(/^cuda-(\d+)(?:\.(\d+))?/);
+    if (!match) return null;
+    return [Number(match[1]), Number(match[2] ?? "0")];
+  };
+
+  const getRecommendedVariantId = (card: BackendCardView): string | null => {
+    if (!primaryGpuVendor) return null;
+    const vendorMatches = card.variants.filter(
+      (v) => v.recommendedVendor === primaryGpuVendor
+    );
+    if (vendorMatches.length === 0) return null;
+
+    const availableMatches = vendorMatches.filter(
+      (v) => Boolean(v.assetName) || v.installed
+    );
+    const candidates =
+      availableMatches.length > 0 ? availableMatches : vendorMatches;
+
+    if (candidates.length === 1) return candidates[0].id;
+
+    if (primaryGpuVendor === "NVIDIA") {
+      const gpuCuda = parseVersionTuple(primaryGpu?.cudaVersion);
+      if (gpuCuda) {
+        const versioned = candidates
+          .map((v) => ({ variant: v, cuda: extractVariantCudaVersion(v) }))
+          .filter(
+            (entry): entry is { variant: BackendVariantView; cuda: [number, number] } =>
+              entry.cuda !== null
+          );
+
+        if (versioned.length > 0) {
+          const compatible = versioned.filter(
+            (entry) => compareVersionTuple(entry.cuda, gpuCuda) <= 0
+          );
+          if (compatible.length > 0) {
+            compatible.sort((a, b) => compareVersionTuple(b.cuda, a.cuda));
+            return compatible[0].variant.id;
+          }
+          versioned.sort((a, b) => compareVersionTuple(a.cuda, b.cuda));
+          return versioned[0].variant.id;
+        }
+      }
+    }
+
+    return candidates[0].id;
+  };
+
+  const getOrderedVariants = (card: BackendCardView): BackendVariantView[] => {
+    const recId = getRecommendedVariantId(card);
+    if (!recId) return card.variants;
+    const recVariant = card.variants.find((v) => v.id === recId);
+    if (!recVariant) return card.variants;
+    return [recVariant, ...card.variants.filter((v) => v.id !== recId)];
+  };
 
   const pickActiveVariant = (card: BackendCardView): BackendVariantView => {
+    const ordered = getOrderedVariants(card);
     const manualId = selectedVariants[card.id];
     if (manualId) {
-      const found = card.variants.find((v) => v.id === manualId);
+      const found = ordered.find((v) => v.id === manualId);
       if (found) return found;
     }
     if (filter === "updates") {
-      const upd = card.variants.find((v) => v.updateAvailable);
+      const upd = ordered.find((v) => v.updateAvailable);
       if (upd) return upd;
     }
-    // Prefer an installed variant, then GPU-recommended variant, then first variant
-    const installed = card.variants.find((v) => v.installed);
+    const installed = ordered.find((v) => v.installed);
     if (installed) return installed;
-    if (primaryGpuVendor) {
-      const gpuMatch = card.variants.find(
-        (v) => v.recommendedVendor === primaryGpuVendor && v.assetName
-      );
-      if (gpuMatch) return gpuMatch;
-    }
-    return card.variants[0];
+    return ordered[0];
   };
 
   const stats = useMemo(() => {
     const catalog = backends?.catalog ?? [];
     let totalBackends = catalog.length;
     let installedBackends = 0;
-    let installedVariants = 0;
     let availableBackends = 0;
     let updates = 0;
 
     for (const c of catalog) {
       const instCount = c.variants.filter((v) => v.installed).length;
-      installedVariants += instCount;
       if (instCount > 0) installedBackends++;
       else availableBackends++;
       if (c.variants.some((v) => v.updateAvailable)) updates++;
@@ -148,7 +242,6 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
     return {
       totalBackends,
       installedBackends,
-      installedVariants,
       availableBackends,
       updates,
       custom: backends?.custom.length ?? 0,
@@ -158,6 +251,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
   const groupedCatalog = useMemo(() => {
     const catalog = backends?.catalog ?? [];
     const groups: Record<string, BackendCardView[]> = {};
+    const q = searchQuery.trim().toLowerCase();
 
     for (const card of catalog) {
       if (categoryFilter !== "all" && card.category !== categoryFilter) {
@@ -171,6 +265,15 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       if (filter === "updates" && !hasUpdate) continue;
       if (filter === "custom") continue;
 
+      if (
+        q &&
+        !card.name.toLowerCase().includes(q) &&
+        !card.subtitle.toLowerCase().includes(q) &&
+        !card.repo.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+
       if (!groups[card.category]) groups[card.category] = [];
       groups[card.category].push(card);
     }
@@ -179,7 +282,6 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       groups[key].sort((a, b) => {
         if (sortBy === "name") return a.name.localeCompare(b.name);
         if (sortBy === "variants") return b.variants.length - a.variants.length;
-        // Recommended: installed backends first, then GPU-compatible, then catalog order
         const aInst = a.variants.some((v) => v.installed) ? 2 : 0;
         const bInst = b.variants.some((v) => v.installed) ? 2 : 0;
         const aGpu =
@@ -200,7 +302,46 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       ([a], [b]) =>
         (CATEGORY_META[a]?.order ?? 99) - (CATEGORY_META[b]?.order ?? 99)
     );
-  }, [backends, filter, categoryFilter, sortBy, primaryGpuVendor]);
+  }, [backends, filter, categoryFilter, searchQuery, sortBy, primaryGpuVendor]);
+
+  const filteredCustom = useMemo(() => {
+    const list = backends?.custom ?? [];
+    const q = searchQuery.trim().toLowerCase();
+    return list.filter((cb) => {
+      if (categoryFilter !== "all" && cb.category !== categoryFilter)
+        return false;
+      if (
+        q &&
+        !cb.name.toLowerCase().includes(q) &&
+        !cb.description.toLowerCase().includes(q) &&
+        !cb.executablePath.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [backends, categoryFilter, searchQuery]);
+
+  const openNewCustomModal = () => {
+    setEditingCustomId(null);
+    setCustomForm(EMPTY_CUSTOM_FORM);
+    setShowCustomModal(true);
+  };
+
+  const openEditCustomModal = (cb: CustomBackend) => {
+    setEditingCustomId(cb.id);
+    setCustomForm({
+      id: cb.id,
+      name: cb.name,
+      category: cb.category,
+      executablePath: cb.executablePath,
+      argsTemplate: cb.argsTemplate,
+      checkEndpoint: cb.checkEndpoint,
+      supportedExtensions: cb.supportedExtensions.join(", "),
+      description: cb.description,
+    });
+    setShowCustomModal(true);
+  };
 
   const handleBrowseCustomExe = async () => {
     const selected = await openDialog({
@@ -213,15 +354,17 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
     }
   };
 
-  const handleCreateCustom = async (e: React.FormEvent) => {
+  const handleSaveCustom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!customForm.name.trim() || !customForm.executablePath.trim()) return;
     const id =
+      editingCustomId ??
       "custom-" +
-      customForm.name
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, "-")
-        .replace(/^-|-$/g, "");
+        customForm.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-|-$/g, "");
+
     await onAddCustomBackend({
       id,
       name: customForm.name.trim(),
@@ -236,15 +379,8 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       description: customForm.description.trim(),
     });
     setShowCustomModal(false);
-    setCustomForm({
-      name: "",
-      category: "llm",
-      executablePath: "",
-      argsTemplate: "--port {port} --model {model}",
-      checkEndpoint: "/health",
-      supportedExtensions: ".onnx,.gguf",
-      description: "",
-    });
+    setEditingCustomId(null);
+    setCustomForm(EMPTY_CUSTOM_FORM);
   };
 
   const filterButtons: {
@@ -265,17 +401,27 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
     { id: "custom", label: "Custom Servers", count: stats.custom },
   ];
 
-  const categoryTabs: { id: CategoryFilter; label: string }[] = [
-    { id: "all", label: "All" },
-    { id: "llm", label: "LLMs & Text" },
-    { id: "audio", label: "Audio & Speech" },
-    { id: "image", label: "Image Gen" },
-    { id: "router", label: "Router" },
-  ];
+  const categoryTabs: { id: CategoryFilter; label: string }[] =
+    filter === "custom"
+      ? [
+          { id: "all", label: "All" },
+          { id: "llm", label: "LLMs & Text" },
+          { id: "audio", label: "Audio & Speech" },
+          { id: "image", label: "Image Gen" },
+        ]
+      : [
+          { id: "all", label: "All" },
+          { id: "router", label: "Router" },
+          { id: "llm", label: "LLMs & Text" },
+          { id: "audio", label: "Audio & Speech" },
+          { id: "image", label: "Image Gen" },
+        ];
 
   const renderBackendCard = (card: BackendCardView) => {
+    const orderedVariants = getOrderedVariants(card);
+    const recommendedVariantId = getRecommendedVariantId(card);
     const active = pickActiveVariant(card);
-    const installedCount = card.variants.filter((v) => v.installed).length;
+    const installedVariants = orderedVariants.filter((v) => v.installed);
     const dlKey = `backend:${card.id}:${active.id}`;
     const dl = downloads[dlKey];
     const isBusy =
@@ -285,11 +431,40 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
         ? Math.min(100, Math.round((dl.downloadedBytes / dl.totalBytes) * 100))
         : 0;
     const isRecommended =
-      primaryGpuVendor && active.recommendedVendor === primaryGpuVendor;
+      recommendedVariantId !== null && active.id === recommendedVariantId;
     const versionTag = active.installedVersion ?? active.latestVersion ?? "—";
+    const isLibraryOrCli = card.category !== "router" && !card.routable;
+    const speed = formatSpeed(dl?.speedBps);
+    const eta = formatEta(dl?.etaSecs);
 
     const selectVariant = (variantId: string) => {
       setSelectedVariants((prev) => ({ ...prev, [card.id]: variantId }));
+    };
+
+    const installedSummaryBadge = () => {
+      if (installedVariants.length === 0) return null;
+      if (active.installed) {
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400 shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+            {active.externalDetected
+              ? "Detected"
+              : `${active.label} installed`}
+          </span>
+        );
+      }
+      // Active variant is NOT installed, but another variant of this card is
+      return (
+        <span
+          title={`Installed build(s): ${installedVariants.map((v) => v.label).join(", ")}`}
+          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1a2232] border border-[#2b3850] text-[11px] font-medium text-[#aeb8cb] shrink-0"
+        >
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+          {installedVariants.length === 1
+            ? `${installedVariants[0].label} installed`
+            : `${installedVariants.length} builds installed`}
+        </span>
+      );
     };
 
     if (viewMode === "list") {
@@ -299,7 +474,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
           className="rounded-xl bg-[#131822] border border-[#1e2636] hover:border-[#2c384e] transition-colors px-4 py-3.5 flex flex-wrap items-center justify-between gap-4"
         >
           <div className="min-w-0 flex-1 space-y-2">
-            <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap">
               <h3 className="text-sm font-semibold text-[#f3f6fb]">
                 {card.name}
               </h3>
@@ -309,26 +484,45 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
               <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[10px] text-[#c5cfe0]">
                 {versionTag}
               </span>
-              {installedCount > 0 ? (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  {active.externalDetected
-                    ? "Detected"
-                    : installedCount > 1
-                      ? `${installedCount} Installed`
-                      : "Installed"}
+              {isLibraryOrCli && (
+                <span
+                  title={card.runtimeNote ?? "Not directly routable via llama-swap"}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/10 border border-amber-500/25 text-[10px] text-amber-300"
+                >
+                  <AlertTriangle className="w-2.5 h-2.5" />
+                  Not directly routable
                 </span>
-              ) : isRecommended ? (
+              )}
+              {active.runtimeStatus && (
+                <span
+                  title={active.runtimeStatus.message}
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] ${
+                    active.runtimeStatus.level === "ready"
+                      ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-300"
+                      : "bg-amber-500/10 border-amber-500/25 text-amber-300"
+                  }`}
+                >
+                  {active.runtimeStatus.level === "ready" ? (
+                    <CheckCircle2 className="w-2.5 h-2.5" />
+                  ) : (
+                    <AlertTriangle className="w-2.5 h-2.5" />
+                  )}
+                  {active.runtimeStatus.level === "ready"
+                    ? "GPU ready"
+                    : "Check runtime"}
+                </span>
+              )}
+              {installedSummaryBadge()}
+              {isRecommended && !active.installed && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-medium text-[#f5b038]">
                   <Sparkles className="w-2.5 h-2.5" />
                   Fits GPU
                 </span>
-              ) : null}
+              )}
             </div>
 
-            {/* Inline Variant Switcher */}
             <div className="flex items-center flex-wrap gap-1.5">
-              {card.variants.map((v) => {
+              {orderedVariants.map((v) => {
                 const isActive = v.id === active.id;
                 return (
                   <button
@@ -357,13 +551,24 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 {formatBytes(active.assetSize)}
               </span>
             )}
-            {active.installed ? (
+            {isBusy ? (
+              <button
+                onClick={() => onCancelDownload(dlKey)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-xs text-rose-300 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                <span>
+                  {dl.status === "extracting"
+                    ? `Extracting… ${pct}%`
+                    : `Cancel (${pct}%)`}
+                </span>
+              </button>
+            ) : active.installed ? (
               <>
                 {active.updateAvailable && (
                   <button
                     onClick={() => onInstallVariant(card.id, active.id)}
-                    disabled={Boolean(isBusy)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-xs font-semibold cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
                     <span>Update</span>
@@ -371,8 +576,14 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 )}
                 {!active.externalDetected && (
                   <button
-                    onClick={() => onUninstallVariant(card.id, active.id)}
-                    disabled={Boolean(isBusy)}
+                    onClick={() =>
+                      setUninstallTarget({
+                        backendId: card.id,
+                        backendName: card.name,
+                        variantId: active.id,
+                        variantLabel: active.label,
+                      })
+                    }
                     className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18202e] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#253044] text-xs text-[#c5cfe0] cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -392,17 +603,11 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             ) : (
               <button
                 onClick={() => onInstallVariant(card.id, active.id)}
-                disabled={Boolean(isBusy) || !active.assetName}
+                disabled={!active.assetName}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a2230] hover:bg-[#232d40] border border-[#2b364a] text-xs font-medium text-[#e6ecf5] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Download className="w-3.5 h-3.5 text-[#f5b038]" />
-                <span>
-                  {isBusy
-                    ? `${pct}%`
-                    : active.assetName
-                      ? "Install"
-                      : "Unavailable"}
-                </span>
+                <span>{active.assetName ? "Install" : "Unavailable"}</span>
               </button>
             )}
           </div>
@@ -416,7 +621,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
         className="rounded-xl bg-[#131822] border border-[#1e2636] hover:border-[#2c384e] transition-colors p-4 flex flex-col justify-between gap-3.5"
       >
         <div className="space-y-3">
-          {/* Card Header: Backend Name + Status Pill */}
+          {/* Card Header */}
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">
               <h3 className="text-base font-semibold text-[#f3f6fb] tracking-tight truncate">
@@ -426,26 +631,12 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 {card.subtitle}
               </p>
             </div>
-            {installedCount > 0 ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400 shrink-0">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                {active.externalDetected && installedCount === 1
-                  ? "Detected"
-                  : installedCount > 1
-                    ? `${installedCount} Installed`
-                    : "Installed"}
-              </span>
-            ) : isRecommended ? (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-medium text-[#f5b038] shrink-0">
-                <Sparkles className="w-2.5 h-2.5" />
-                Fits GPU
-              </span>
-            ) : null}
+            {installedSummaryBadge()}
           </div>
 
           {/* Variant Selector Pills */}
           <div className="flex items-center flex-wrap gap-1.5">
-            {card.variants.map((v) => {
+            {orderedVariants.map((v) => {
               const isSelected = v.id === active.id;
               const vDl = downloads[`backend:${card.id}:${v.id}`];
               const vBusy =
@@ -478,6 +669,12 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             <span className="px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] font-mono text-[11px] text-[#aeb8cb]">
               {active.runtimeKind}
             </span>
+            {isRecommended && (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-medium text-[#f5b038]">
+                <Sparkles className="w-2.5 h-2.5" />
+                Fits GPU
+              </span>
+            )}
             <button
               onClick={() =>
                 openUrl(
@@ -505,6 +702,52 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             {active.description}
           </p>
 
+          {/* Honest Runtime Capability Note */}
+          {card.runtimeNote && (
+            <div
+              className={`flex items-start gap-2 p-2 rounded-lg border text-[11px] leading-snug ${
+                isLibraryOrCli
+                  ? "bg-amber-500/8 border-amber-500/25 text-amber-200/90"
+                  : "bg-[#0e141f] border-[#1f293b] text-[#9aa4b8]"
+              }`}
+            >
+              {isLibraryOrCli ? (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              ) : (
+                <Info className="w-3.5 h-3.5 text-sky-400 shrink-0 mt-0.5" />
+              )}
+              <span>{card.runtimeNote}</span>
+            </div>
+          )}
+
+          {active.installed && !active.externalDetected && (
+            <div className="flex flex-wrap gap-3 text-xs">
+              {card.routable && <button className="text-[#f5a623] cursor-pointer" onClick={() => onDefault(card.id, preferredVariants[card.id] === active.id ? "" : active.id)}>
+                {preferredVariants[card.id] === active.id ? "Default ? Reset to auto" : "Use as default"}
+              </button>}
+              <button className="cursor-pointer text-[#b8c2d4]" onClick={() => onProbe(card.id, active.id)}>Check executable</button>
+              {card.autoVariant && <span className="text-[#8b95aa]">Auto uses {card.autoVariant}</span>}
+            </div>
+          )}
+          {preferredVariants[card.id] && preferredVariants[card.id] !== card.autoVariant && <p className="text-xs text-amber-300">Default {preferredVariants[card.id]} is unavailable. Auto uses {card.autoVariant ?? "no variant"}.</p>}
+          {/* Live Variant Runtime Readiness (e.g. CUDA + cuDNN 9 DLL check) */}
+          {active.runtimeStatus && (
+            <div
+              className={`flex items-start gap-2 p-2 rounded-lg border text-[11px] leading-snug ${
+                active.runtimeStatus.level === "ready"
+                  ? "bg-emerald-500/8 border-emerald-500/25 text-emerald-200/90"
+                  : "bg-amber-500/8 border-amber-500/25 text-amber-200/90"
+              }`}
+            >
+              {active.runtimeStatus.level === "ready" ? (
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+              )}
+              <span>{active.runtimeStatus.message}</span>
+            </div>
+          )}
+
           {/* Optional Technical Details */}
           {showTechnicalDetails && (
             <div className="p-2.5 rounded-lg bg-[#0d1118] border border-[#1d2534] text-[10px] font-mono text-[#7f8a9f] space-y-1 break-all">
@@ -520,20 +763,20 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             </div>
           )}
 
-          {/* Inline Download Progress */}
+          {/* Inline Download Progress with Cancel */}
           {isBusy && (
-            <div className="pt-0.5">
+            <div className="pt-0.5 space-y-1.5">
               <div className="h-1.5 w-full bg-[#1e2636] rounded-full overflow-hidden">
                 <div
                   className="h-full bg-[#f5a623] transition-all"
                   style={{ width: `${pct}%` }}
                 />
               </div>
-              <div className="flex justify-between text-[10px] text-[#8b95aa] mt-1 font-mono">
+              <div className="flex items-center justify-between text-[10px] text-[#8b95aa] font-mono">
                 <span>
                   {dl.status === "extracting"
-                    ? "Extracting..."
-                    : `Downloading ${pct}%`}
+                    ? `Extracting… ${pct}%`
+                    : `${pct}%${speed ? ` · ${speed}` : ""}${eta ? ` · ${eta}` : ""}`}
                 </span>
                 <span>
                   {formatBytes(dl.downloadedBytes)} /{" "}
@@ -544,7 +787,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
           )}
         </div>
 
-        {/* Footer: License & Size + Action Buttons for Selected Variant */}
+        {/* Footer */}
         <div className="pt-3 border-t border-[#1c2433] flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 text-[11px] text-[#6d788e] min-w-0">
             <span className="inline-flex items-center gap-1 shrink-0">
@@ -560,13 +803,20 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {active.installed ? (
+            {isBusy ? (
+              <button
+                onClick={() => onCancelDownload(dlKey)}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-medium text-rose-300 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Cancel</span>
+              </button>
+            ) : active.installed ? (
               <>
                 {active.updateAvailable && (
                   <button
                     onClick={() => onInstallVariant(card.id, active.id)}
-                    disabled={Boolean(isBusy)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-[11px] font-semibold cursor-pointer"
                   >
                     <Download className="w-3 h-3" />
                     <span>Update</span>
@@ -574,8 +824,14 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 )}
                 {!active.externalDetected && (
                   <button
-                    onClick={() => onUninstallVariant(card.id, active.id)}
-                    disabled={Boolean(isBusy)}
+                    onClick={() =>
+                      setUninstallTarget({
+                        backendId: card.id,
+                        backendName: card.name,
+                        variantId: active.id,
+                        variantLabel: active.label,
+                      })
+                    }
                     className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#18202e] hover:bg-rose-500/15 hover:text-rose-300 hover:border-rose-500/30 border border-[#253044] text-[11px] text-[#c5cfe0] transition-colors cursor-pointer"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -601,16 +857,14 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             ) : (
               <button
                 onClick={() => onInstallVariant(card.id, active.id)}
-                disabled={Boolean(isBusy) || !active.assetName}
+                disabled={!active.assetName}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a2230] hover:bg-[#242f42] border border-[#2b374c] text-xs font-medium text-[#e6ecf5] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <Download className="w-3 h-3 text-[#f5b038]" />
                 <span>
-                  {isBusy
-                    ? "Installing..."
-                    : active.assetName
-                      ? `Install ${card.variants.length > 1 ? active.label.split(" ")[0] : ""}`.trim()
-                      : "Unavailable"}
+                  {active.assetName
+                    ? `Install ${card.variants.length > 1 ? active.label.split(" ")[0] : ""}`.trim()
+                    : "Unavailable"}
                 </span>
               </button>
             )}
@@ -634,7 +888,12 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
               return (
                 <button
                   key={btn.id}
-                  onClick={() => setFilter(btn.id)}
+                  onClick={() => {
+                    setFilter(btn.id);
+                    if (btn.id === "custom" && categoryFilter === "router") {
+                      setCategoryFilter("all");
+                    }
+                  }}
                   className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
                     active
                       ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/25"
@@ -657,7 +916,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             })}
           </div>
 
-          <div className="mt-6 pt-5 border-t border-[#1c2332] space-y-4 px-1">
+          <div className="mt-6 pt-5 border-t border-[#1c2332] px-1">
             <button
               type="button"
               onClick={() => onToggleTechnicalDetails(!showTechnicalDetails)}
@@ -675,14 +934,6 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                   }`}
                 />
               </span>
-            </button>
-
-            <button
-              onClick={() => setShowCustomModal(true)}
-              className="w-full flex items-center justify-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#1a2230] hover:bg-[#232d40] border border-[#2a3448] text-xs font-medium text-[#e6ecf5] transition-colors cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5 text-[#f5b038]" />
-              <span>Add Custom Server</span>
             </button>
           </div>
         </div>
@@ -703,14 +954,14 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       <main className="flex-1 overflow-y-auto p-7">
         <div className="max-w-6xl mx-auto">
           {/* Page Header */}
-          <div className="flex items-start justify-between gap-4 mb-5">
+          <div className="flex flex-wrap items-start justify-between gap-4 mb-5">
             <div>
               <h1 className="text-2xl font-bold text-[#f3f6fb] tracking-tight">
                 Backends
               </h1>
               <p className="text-xs text-[#8792a7] mt-1">
-                Install and manage local inference engines directly from GitHub
-                Releases. Pick a hardware build inside each card.
+                Install and manage local inference engines from GitHub Releases.
+                Select a hardware build inside each card.
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -720,8 +971,15 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 </span>{" "}
                 Installed ·{" "}
                 <span className="text-[#e6ecf5]">{stats.totalBackends}</span>{" "}
-                Engines
+                Catalog
               </div>
+              <button
+                onClick={openNewCustomModal}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#1a2230] hover:bg-[#232d40] border border-[#2a3448] text-xs font-medium text-[#e6ecf5] transition-colors cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#f5b038]" />
+                <span>Add Custom Server</span>
+              </button>
               <button
                 onClick={onRefresh}
                 disabled={loading}
@@ -736,41 +994,63 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             </div>
           </div>
 
-          {/* Category Pill Bar + Styled Sort Dropdown + Grid/List Toggle */}
+          {/* Search + Category Pill Bar + Sort + Grid/List Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-3 mb-7">
-            <div className="inline-flex items-center gap-1 bg-[#111620] border border-[#1e2636] rounded-xl p-1">
-              {categoryTabs.map((tab) => {
-                const active = categoryFilter === tab.id;
-                return (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center gap-1 bg-[#111620] border border-[#1e2636] rounded-xl p-1">
+                {categoryTabs.map((tab) => {
+                  const active = categoryFilter === tab.id;
+                  return (
+                    <button
+                      key={tab.id}
+                      onClick={() => setCategoryFilter(tab.id)}
+                      className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-[#222b3c] text-[#f3f6fb] shadow-xs"
+                          : "text-[#848fa4] hover:text-[#e6ecf5]"
+                      }`}
+                    >
+                      {tab.label}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="relative w-52">
+                <Search className="w-3.5 h-3.5 text-[#687389] absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Filter backends..."
+                  className="w-full pl-8 pr-7 py-1.5 rounded-lg bg-[#111620] border border-[#1e2636] text-xs text-[#e6ecf5] placeholder-[#657086] focus:outline-none focus:border-[#384c70]"
+                />
+                {searchQuery && (
                   <button
-                    key={tab.id}
-                    onClick={() => setCategoryFilter(tab.id)}
-                    className={`px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                      active
-                        ? "bg-[#222b3c] text-[#f3f6fb] shadow-xs"
-                        : "text-[#848fa4] hover:text-[#e6ecf5]"
-                    }`}
+                    onClick={() => setSearchQuery("")}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[#687389] hover:text-[#e6ecf5] cursor-pointer"
                   >
-                    {tab.label}
+                    <X className="w-3 h-3" />
                   </button>
-                );
-              })}
+                )}
+              </div>
             </div>
 
             <div className="flex items-center gap-2">
-              <Select
-                value={sortBy}
-                onChange={(v) => setSortBy(v as SortMode)}
-                prefix="Sort by:"
-                size="sm"
-                align="right"
-                className="w-[185px]"
-                options={[
-                  { value: "recommended", label: "Recommended" },
-                  { value: "name", label: "Name (A–Z)" },
-                  { value: "variants", label: "Most Builds" },
-                ]}
-              />
+              {filter !== "custom" && (
+                <Select
+                  value={sortBy}
+                  onChange={(v) => setSortBy(v as SortMode)}
+                  prefix="Sort by:"
+                  size="sm"
+                  align="right"
+                  className="w-[185px]"
+                  options={[
+                    { value: "recommended", label: "Recommended" },
+                    { value: "name", label: "Name (A–Z)" },
+                    { value: "variants", label: "Most Builds" },
+                  ]}
+                />
+              )}
 
               <div className="inline-flex items-center bg-[#121721] border border-[#1e2636] rounded-lg p-0.5">
                 <button
@@ -837,6 +1117,12 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             );
           })}
 
+          {filter !== "custom" && groupedCatalog.length === 0 && (
+            <div className="rounded-xl border border-dashed border-[#242e40] bg-[#10141d] p-8 text-center text-xs text-[#737e94] mb-8">
+              No backends match the current filter criteria.
+            </div>
+          )}
+
           {/* Custom Backends Section */}
           {(filter === "all" || filter === "custom") && (
             <section className="mb-8">
@@ -847,37 +1133,45 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                   </h2>
                   <p className="text-xs text-[#737e94] mt-0.5">
                     Bring any local HTTP server (ONNX server, Lemonade, Python
-                    scripts) and manage it through llama-swap.
+                    scripts) and route it through llama-swap.
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowCustomModal(true)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161d29] hover:bg-[#1f2839] border border-[#253044] text-xs font-medium text-[#e6ecf5] cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5 text-[#f5b038]" />
-                  <span>Add Custom Server</span>
-                </button>
+                <span className="px-2.5 py-1 rounded-full bg-[#131822] border border-[#1f2838] text-[11px] text-[#8b95aa] shrink-0">
+                  {filteredCustom.length} server
+                  {filteredCustom.length === 1 ? "" : "s"}
+                </span>
               </div>
 
-              {(backends?.custom.length ?? 0) === 0 ? (
-                <div className="rounded-xl border border-dashed border-[#242e40] bg-[#10141d] p-6 text-center text-xs text-[#737e94]">
-                  No custom servers registered yet. Add any local executable to
-                  wire it into Tonic and{" "}
-                  <span className="font-mono text-[#a6b0c4]">llama-swap</span>.
+              {filteredCustom.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-[#242e40] bg-[#10141d] p-6 text-center space-y-3">
+                  <p className="text-xs text-[#737e94]">
+                    {(backends?.custom.length ?? 0) === 0
+                      ? "No custom servers registered yet. Add any local executable to wire it into Tonic and llama-swap."
+                      : "No custom servers match the current category or search query."}
+                  </p>
+                  {(backends?.custom.length ?? 0) === 0 && (
+                    <button
+                      onClick={openNewCustomModal}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#161d29] hover:bg-[#1f2839] border border-[#253044] text-xs font-medium text-[#e6ecf5] cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-[#f5b038]" />
+                      <span>Add Custom Server</span>
+                    </button>
+                  )}
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                  {backends!.custom.map((cb) => (
+                  {filteredCustom.map((cb) => (
                     <div
                       key={cb.id}
                       className="rounded-xl bg-[#131822] border border-[#1e2636] p-4 flex flex-col justify-between gap-3"
                     >
                       <div>
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-semibold text-[#f3f6fb]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[#f3f6fb] truncate">
                             {cb.name}
                           </span>
-                          <span className="text-[10px] uppercase px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] text-[#a3adc2] font-mono">
+                          <span className="text-[10px] uppercase px-2 py-0.5 rounded-md bg-[#1a2130] border border-[#252f42] text-[#a3adc2] font-mono shrink-0">
                             {cb.category}
                           </span>
                         </div>
@@ -891,11 +1185,23 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                           <div className="text-[#f5b038]">
                             {cb.argsTemplate}
                           </div>
+                          {cb.supportedExtensions.length > 0 && (
+                            <div className="text-[#687389]">
+                              Extensions: {cb.supportedExtensions.join(", ")}
+                            </div>
+                          )}
                         </div>
                       </div>
                       <div className="flex items-center gap-2 pt-2 border-t border-[#1c2433]">
                         <button
-                          onClick={() => onRemoveCustomBackend(cb.id)}
+                          onClick={() => openEditCustomModal(cb)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#253044] text-xs text-[#c5cfe0] cursor-pointer"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
+                        <button
+                          onClick={() => setRemoveCustomTarget(cb)}
                           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#18202e] hover:bg-rose-500/15 hover:text-rose-300 border border-[#253044] text-xs text-[#c5cfe0] cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
@@ -903,7 +1209,8 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                         </button>
                         <button
                           onClick={() => onOpenFolder(cb.executablePath)}
-                          className="p-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#253044] text-[#9aa4b8] cursor-pointer"
+                          className="p-1.5 rounded-lg bg-[#18202e] hover:bg-[#222c3f] border border-[#253044] text-[#9aa4b8] cursor-pointer ml-auto"
+                          title="Open executable folder"
                         >
                           <FolderOpen className="w-3.5 h-3.5" />
                         </button>
@@ -917,16 +1224,23 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
         </div>
       </main>
 
-      {/* Add Custom Backend Modal */}
+      {/* Add / Edit Custom Backend Modal */}
       {showCustomModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+        <div
+          className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setShowCustomModal(false);
+          }}
+        >
           <form
-            onSubmit={handleCreateCustom}
+            onSubmit={handleSaveCustom}
             className="w-full max-w-lg rounded-2xl bg-[#121721] border border-[#242e40] p-5 shadow-2xl space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-[#f3f6fb]">
-                Register Custom Server Binary
+                {editingCustomId
+                  ? "Edit Custom Server Binary"
+                  : "Register Custom Server Binary"}
               </h3>
               <button
                 type="button"
@@ -1035,20 +1349,37 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
               </div>
               <div>
                 <label className="block text-xs text-[#9aa4b8] mb-1">
-                  Description
+                  Supported Extensions
                 </label>
                 <input
-                  value={customForm.description}
+                  value={customForm.supportedExtensions}
                   onChange={(e) =>
                     setCustomForm((f) => ({
                       ...f,
-                      description: e.target.value,
+                      supportedExtensions: e.target.value,
                     }))
                   }
-                  placeholder="Optional note"
-                  className="w-full px-3 py-2 rounded-lg bg-[#0d1118] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                  placeholder=".onnx, .gguf"
+                  className="w-full px-3 py-2 rounded-lg bg-[#0d1118] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs text-[#9aa4b8] mb-1">
+                Description
+              </label>
+              <input
+                value={customForm.description}
+                onChange={(e) =>
+                  setCustomForm((f) => ({
+                    ...f,
+                    description: e.target.value,
+                  }))
+                }
+                placeholder="Optional note about this server"
+                className="w-full px-3 py-2 rounded-lg bg-[#0d1118] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+              />
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
@@ -1063,12 +1394,78 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                 type="submit"
                 className="px-4 py-2 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] text-[#0b0e14] text-xs font-semibold cursor-pointer"
               >
-                Save Server
+                {editingCustomId ? "Update Server" : "Save Server"}
               </button>
             </div>
           </form>
         </div>
       )}
+
+      {/* Confirm Uninstall Backend Variant */}
+      <ConfirmDialog
+        open={Boolean(uninstallTarget)}
+        title="Remove installed backend?"
+        description={
+          uninstallTarget ? (
+            <>
+              This will delete{" "}
+              <span className="font-mono text-[#e6ecf5]">
+                {uninstallTarget.backendName} ({uninstallTarget.variantLabel})
+              </span>{" "}
+              from your backends directory. Models assigned exclusively to this
+              build will stop loading until reinstalled.
+            </>
+          ) : null
+        }
+        confirmLabel="Remove Backend"
+        destructive
+        busy={confirmBusy}
+        onConfirm={async () => {
+          if (!uninstallTarget) return;
+          setConfirmBusy(true);
+          try {
+            await onUninstallVariant(
+              uninstallTarget.backendId,
+              uninstallTarget.variantId
+            );
+            setUninstallTarget(null);
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+        onCancel={() => setUninstallTarget(null)}
+      />
+
+      {/* Confirm Remove Custom Server */}
+      <ConfirmDialog
+        open={Boolean(removeCustomTarget)}
+        title="Remove custom server?"
+        description={
+          removeCustomTarget ? (
+            <>
+              Unregister{" "}
+              <span className="font-mono text-[#e6ecf5]">
+                {removeCustomTarget.name}
+              </span>{" "}
+              from Tonic? Your local executable file will not be deleted.
+            </>
+          ) : null
+        }
+        confirmLabel="Remove Server"
+        destructive
+        busy={confirmBusy}
+        onConfirm={async () => {
+          if (!removeCustomTarget) return;
+          setConfirmBusy(true);
+          try {
+            await onRemoveCustomBackend(removeCustomTarget.id);
+            setRemoveCustomTarget(null);
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+        onCancel={() => setRemoveCustomTarget(null)}
+      />
     </div>
   );
 };

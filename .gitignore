@@ -5,17 +5,26 @@ node_modules/
 # Build outputs
 dist/
 dist-ssr/
+.vite/
+*.tsbuildinfo
 *.local
+
+# Environment
+.env
+.env.*
+!.env.example
 
 # Rust / Tauri
 src-tauri/target/
 src-tauri/WixTools/
 src-tauri/gen/schemas/
 
-# IDE / OS
+# IDE / OS / Logs
 .vscode/*
 !.vscode/extensions.json
 .idea/
 .DS_Store
 Thumbs.db
+Desktop.ini
 *.log
+log.txt

@@ -26,9 +26,9 @@ Model loading, hot-swapping, startup preloading, and idle VRAM eviction all stay
 
 ## Highlights
 
-- **Single-Endpoint Hot-Swapping** — Route chat, vision, embeddings, speech-to-text, and image generation through one local URL with automatic hot-reloads, startup preloading, idle unload TTLs, and flexible concurrency modes (`Single Model`, `1 per Task`, `Multi-Model`, plus per-model `Co-exist` and `Exclusive` overrides).
+- **Single-Endpoint Hot-Swapping** — Route chat, vision, embeddings, text-to-speech, speech-to-text, and image generation through one local URL with automatic hot-reloads, startup preloading, idle unload TTLs, and flexible concurrency modes (`Single Model`, `1 per Task`, `Multi-Model`, plus per-model `Co-exist` and `Exclusive` overrides).
 - **One-Click Backend Manager** — Install and update upstream Windows x64 binaries directly from GitHub Releases with automatic CUDA runtime DLL bundling, hardware-aware variant selection, and support for custom inference servers.
-- **Zero-Duplicate Model Library & Hardware Advisor** — Reuse existing Hugging Face Hub, LM Studio, or custom model folders in place. Browse Hugging Face with GGUF VRAM/RAM fit estimates, automatic `mmproj` vision projector pairing, Quick Setup presets, and opt-in `llama-bench` hardware calibration.
+- **Zero-Duplicate Model Library & Hardware Advisor** — Reuse existing Hugging Face Hub, LM Studio, or custom model folders in place. Browse and download GGUF files or multi-file Safetensors/ONNX bundles from Hugging Face with VRAM/RAM fit estimates, automatic `mmproj` vision projector pairing, Quick Setup presets, per-model `llama-bench` hardware calibration, and built-in TTS/STT audio testing.
 - **Built-In Local Chat** — Fast streaming interface with Markdown and syntax highlighting, template-aware reasoning/thinking controls, image attachments for vision models, per-chat sampling controls, TTFT and tok/s metrics, and local conversation history.
 - **Live Telemetry & Router Diagnostics** — Real-time GPU VRAM, utilization, temperature, and power monitoring (NVML with DXGI/WMI fallback), CPU/RAM/disk usage, active model and process controls, live proxy/upstream log streaming, generated YAML inspection, and one-click inference tests.
 - **Independent Background Operation** — Leave `llama-swap` running after closing Tonic (or enable **Session only** to stop it on exit), and optionally start the router headlessly on Windows sign-in.
@@ -37,12 +37,12 @@ Model loading, hot-swapping, startup preloading, and idle VRAM eviction all stay
 ## Screenshots
 
 ### Models & Hardware Advisor
-Inspect GGUF memory budgets, apply Quick Setup presets, tune context length and KV cache quantization (`Q8_0` / `Q4_0` + Flash Attention), pair vision projectors, and discover models on Hugging Face.
+Inspect GGUF memory budgets, apply Quick Setup presets, tune context length and KV cache quantization (`Q8_0` / `Q4_0` + Flash Attention), pair vision projectors, run per-model `llama-bench` hardware benchmarks or TTS/STT audio tests, and discover models on Hugging Face.
 
 <img src="docs/screenshots/models.png" alt="Tonic Models and Hardware Advisor" width="100%" />
 
 ### Inference Backends
-Manage upstream builds for LLMs, audio, and image generation with automatic GPU variant recommendations and executable verification.
+Manage upstream builds for LLMs, text-to-speech, speech-to-text, and image generation with automatic GPU variant recommendations and executable verification.
 
 <img src="docs/screenshots/backends.png" alt="Tonic Backends Catalog" width="100%" />
 
@@ -64,8 +64,9 @@ Configure model scan directories, router host/port, idle unload TTL, Windows sta
 | [**llama.cpp**](https://github.com/ggml-org/llama.cpp) | LLM | Chat, completion, vision (`mmproj`), embeddings | CUDA 12.4, CUDA 13.5, ROCm, SYCL, CPU |
 | [**ik_llama.cpp**](https://github.com/Thireus/ik_llama.cpp) | LLM | IQ quantizations & fast CPU+GPU MoE offloading | CUDA 12, CUDA 13, CPU (AVX2) |
 | [**RustingStrata**](https://github.com/RustingStudio/RustingStrata) | LLM | Large MoE GGUF models exceeding VRAM (chat, vision) | Windows x64 (CUDA / Vulkan / HIP) |
-| [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) | Audio | Speech-to-text transcription | CUDA 12.4, CUDA 11.8, CPU |
-| [**Sherpa-ONNX**](https://github.com/k2-fsa/sherpa-onnx) | Audio | Parakeet, Moonshine, SenseVoice STT & Kokoro/VITS TTS | CUDA 12, CUDA 13, CPU |
+| [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) | STT | Speech-to-text transcription | CUDA 12.4, CUDA 11.8, CPU |
+| [**Sherpa-ONNX**](https://github.com/k2-fsa/sherpa-onnx) | STT | Parakeet, Moonshine, and SenseVoice speech-to-text | CUDA 12, CUDA 13, CPU |
+| [**audio.cpp**](https://github.com/0xShug0/audio.cpp) | TTS | Qwen3-TTS, Kokoro, PocketTTS, ASR, and audio models (GGUF & Safetensors) | CUDA 13, CUDA 12, Vulkan, CPU |
 | [**stable-diffusion.cpp**](https://github.com/leejet/stable-diffusion.cpp) | Image | Flux, SDXL, SD3.5 image generation | CUDA 12, Vulkan, CPU |
 
 You can also register any **Custom Server** with a custom executable path, argument template (`{model}`, `{port}`), and health check endpoint.

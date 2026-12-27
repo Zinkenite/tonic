@@ -18,6 +18,7 @@ Tonic is a configurator. Keep inference, swapping, preload and idle eviction in 
 - [Router lifecycle](.ai/docs/llama-swap-routing.md) covers ownership, hot reloads, groups, the standalone Sherpa adapter and the isolated router smoke test.
 - [Chat and capabilities](.ai/docs/chat-and-capabilities.md) covers model controls, streaming and saved conversations.
 - [UI standards](.ai/docs/ui-style-and-quality.md) covers visual tokens, window chrome and interaction rules.
+- [README maintenance](.ai/docs/readme-maintenance.md) covers keeping `README.md` and `docs/screenshots/` evergreen without changelog or recency bias.
 - For catalog additions or upstream asset changes, follow [add-backend](.agents/skills/add-backend/SKILL.md).
 
 ## Working Principles

@@ -28,7 +28,8 @@ Model loading, hot-swapping, startup preloading, and idle VRAM eviction all stay
 
 - **Single-Endpoint Hot-Swapping** — Route chat, vision, embeddings, text-to-speech, speech-to-text, and image generation through one local URL with automatic hot-reloads, startup preloading, idle unload TTLs, and flexible concurrency modes (`Single Model`, `1 per Task`, `Multi-Model`, plus per-model `Co-exist` and `Exclusive` overrides).
 - **One-Click Backend Manager** — Install and update upstream Windows x64 binaries directly from GitHub Releases with automatic CUDA runtime DLL bundling, hardware-aware variant selection, and support for custom inference servers.
-- **Zero-Duplicate Model Library & Hardware Advisor** — Reuse existing Hugging Face Hub, LM Studio, or custom model folders in place. Browse and download GGUF files or multi-file Safetensors/ONNX bundles from Hugging Face with VRAM/RAM fit estimates, automatic `mmproj` vision projector pairing, Quick Setup presets, per-model `llama-bench` hardware calibration, and built-in TTS/STT audio testing.
+- **Zero-Duplicate Model Library & Hardware Advisor** — Reuse existing Hugging Face Hub, LM Studio, or custom model folders in place. Browse and download GGUF files or multi-file Safetensors/ONNX bundles from Hugging Face with VRAM/RAM fit estimates, automatic `mmproj` vision projector pairing, Quick Setup presets, and built-in TTS/STT audio testing.
+- **Built-In Model Benchmarking** — Run opt-in per-model benchmarks directly from the **Benchmark** tab with **Tuning Suite** (sweeping variants, KV cache, Flash Attention, CPU threads, MoE offload, or RustingStrata options), **Quick Check**, and **Context Scaling** modes, saved run history, and one-click applying of winning settings to the model draft.
 - **Built-In Local Chat** — Fast streaming interface with Markdown and syntax highlighting, template-aware reasoning/thinking controls, image attachments for vision models, per-chat sampling controls, TTFT and tok/s metrics, and local conversation history.
 - **Live Telemetry & Router Diagnostics** — Real-time GPU VRAM, utilization, temperature, and power monitoring (NVML with DXGI/WMI fallback), CPU/RAM/disk usage, active model and process controls, live proxy/upstream log streaming, generated YAML inspection, and one-click inference tests.
 - **Independent Background Operation** — Leave `llama-swap` running after closing Tonic (or enable **Session only** to stop it on exit), and optionally start the router headlessly on Windows sign-in.
@@ -37,7 +38,7 @@ Model loading, hot-swapping, startup preloading, and idle VRAM eviction all stay
 ## Screenshots
 
 ### Models & Hardware Advisor
-Inspect GGUF memory budgets, apply Quick Setup presets, tune context length and KV cache quantization (`Q8_0` / `Q4_0` + Flash Attention), pair vision projectors, run per-model `llama-bench` hardware benchmarks or TTS/STT audio tests, and discover models on Hugging Face.
+Inspect GGUF memory budgets, apply Quick Setup presets, tune context length and KV cache quantization (`Q8_0` / `Q4_0` + Flash Attention), pair vision projectors, run Tuning Suite / Quick Check / Context Scaling benchmarks in the **Benchmark** tab or test TTS/STT models in **Audio Test**, and discover models on Hugging Face.
 
 <img src="docs/screenshots/models.png" alt="Tonic Models and Hardware Advisor" width="100%" />
 

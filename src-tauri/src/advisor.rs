@@ -121,7 +121,12 @@ fn build_trial_args(path: &str, trial: &Trial) -> Vec<String> {
     args
 }
 
-fn build_rustingstrata_trial_args(path: &str, trial: &Trial, json_out: &Path) -> Vec<String> {
+fn build_rustingstrata_trial_args(
+    path: &str,
+    trial: &Trial,
+    json_out: &Path,
+    fallback_gpu_backend: Option<&str>,
+) -> Vec<String> {
     let pp = trial
         .prompt_tokens
         .or_else(|| trial.depth.filter(|&d| d >= 128))
@@ -156,7 +161,7 @@ fn build_rustingstrata_trial_args(path: &str, trial: &Trial, json_out: &Path) ->
         args.push("--fast-cpu".to_string());
     } else {
         args.push("--gpu".to_string());
-        if let Some(gpu_backend) = trial.gpu_backend.as_deref() {
+        if let Some(gpu_backend) = trial.gpu_backend.as_deref().or(fallback_gpu_backend) {
             if matches!(gpu_backend, "cuda" | "vulkan" | "hip") {
                 args.push("--backend".to_string());
                 args.push(gpu_backend.to_string());
@@ -297,7 +302,8 @@ pub async fn advisor_trial(
     let is_cpu_trial = trial.gpu_layers == Some(0);
     let needs_cuda_env =
         !is_cpu_trial && !matches!(trial.gpu_backend.as_deref(), Some("vulkan" | "hip"));
-    let (tool, path, extra_env) = tokio::task::spawn_blocking(move || {
+    let trial_gpu_backend = trial.gpu_backend.clone();
+    let (tool, path, extra_env, fallback_gpu_backend) = tokio::task::spawn_blocking(move || {
         let m = models::scan_local_models(&state)
             .into_iter()
             .find(|m| m.id == trial_id && m.format == "GGUF")
@@ -312,12 +318,21 @@ pub async fn advisor_trial(
             if variant.is_none() {
                 return Err("A managed RustingStrata installation is required");
             }
-            let env = if needs_cuda_env {
-                crate::llama_swap::build_rustingstrata_env(&state)
+            let (env, fallback) = if needs_cuda_env {
+                let rt = crate::llama_swap::inspect_rustingstrata_runtime(&state);
+                let fallback = if trial_gpu_backend.is_none() && rt.should_fallback_to_vulkan() {
+                    Some("vulkan")
+                } else {
+                    None
+                };
+                (
+                    crate::llama_swap::build_rustingstrata_env_from_status(&rt),
+                    fallback,
+                )
             } else {
-                Vec::new()
+                (Vec::new(), None)
             };
-            Ok((std::path::PathBuf::from(bin), m.file_path, env))
+            Ok((std::path::PathBuf::from(bin), m.file_path, env, fallback))
         } else {
             let (server, variant) = backends::find_installed_backend_binary_and_variant(
                 &state,
@@ -336,7 +351,7 @@ pub async fn advisor_trial(
             if !tool.is_file() {
                 return Err("This build does not include the requested utility");
             }
-            Ok((tool, m.file_path, Vec::new()))
+            Ok((tool, m.file_path, Vec::new(), None))
         }
     })
     .await
@@ -363,7 +378,12 @@ pub async fn advisor_trial(
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     if let Some(ref json_out) = json_out_path {
-        cmd.args(build_rustingstrata_trial_args(&path, &trial, json_out));
+        cmd.args(build_rustingstrata_trial_args(
+            &path,
+            &trial,
+            json_out,
+            fallback_gpu_backend,
+        ));
         for entry in &extra_env {
             if let Some((k, v)) = entry.split_once('=') {
                 cmd.env(k, v);
@@ -491,7 +511,8 @@ mod tests {
         trial.ple_rows = Some("ram".into());
         trial.arena = Some(true);
 
-        let args = build_rustingstrata_trial_args("model.gguf", &trial, Path::new("out.json"));
+        let args =
+            build_rustingstrata_trial_args("model.gguf", &trial, Path::new("out.json"), None);
         assert_eq!(args[0], "bench");
         assert!(args.windows(2).any(|w| w == ["--model", "model.gguf"]));
         assert!(args.windows(2).any(|w| w == ["--pp", "2048"]));

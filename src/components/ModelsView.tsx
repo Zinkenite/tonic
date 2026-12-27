@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { api } from "../api";
+import { type BackendOption } from "../lib/backendCompatibility";
 import { type Options } from "../lib/advisor/browser";
 import { estimateModelMemory, LLM_FLAG_BACKENDS } from "../lib/advisor/memory";
 import { assessModelForHardware } from "../lib/modelAdvisor";
@@ -77,7 +78,7 @@ interface ModelsViewProps {
 type ViewMode = "library" | "discover";
 type TaskFilter = "all" | "chat" | "vision" | "tts" | "stt" | "audio" | "image" | "embed";
 type HfFormatFilter = "gguf" | "audiocpp" | "whisper" | "onnx" | "all";
-type LocalSort = "name" | "size-desc" | "size-asc";
+type LocalSort = "runtime" | "name" | "size-desc" | "size-asc";
 type HfSort = "downloads" | "likes" | "lastModified";
 
 const EMPTY_FORM: LocalModelFormState = {
@@ -143,7 +144,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   const [hfFormat, setHfFormat] = useState<HfFormatFilter>("gguf");
   const [localQuery, setLocalQuery] = useState("");
   const [hfQuery, setHfQuery] = useState("");
-  const [localSort, setLocalSort] = useState<LocalSort>("name");
+  const [localSort, setLocalSort] = useState<LocalSort>("runtime");
   const [hfSort, setHfSort] = useState<HfSort>("downloads");
   const [hfLimit, setHfLimit] = useState<number>(24);
 
@@ -339,6 +340,30 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     };
   }, [selectedHfRepoId, hfDetailReloadTick]);
 
+  const backendRank = useMemo(() => {
+    const map = new Map<string, number>();
+    let idx = 0;
+    for (const c of backends?.catalog ?? []) {
+      if (c.category === "router") continue;
+      map.set(c.id, idx++);
+    }
+    for (const cb of backends?.custom ?? []) {
+      if (!map.has(cb.id)) map.set(cb.id, idx++);
+    }
+    return map;
+  }, [backends]);
+
+  const backendLabelById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of backends?.catalog ?? []) {
+      map.set(c.id, c.name);
+    }
+    for (const cb of backends?.custom ?? []) {
+      if (!map.has(cb.id)) map.set(cb.id, cb.name);
+    }
+    return map;
+  }, [backends]);
+
   // Local list: automatically pins Running first, then Favorites, then user sort
   const filteredLocal = useMemo(() => {
     const q = localQuery.trim().toLowerCase();
@@ -374,11 +399,27 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
         const aFav = a.favorite ? 1 : 0;
         const bFav = b.favorite ? 1 : 0;
         if (aFav !== bFav) return bFav - aFav;
+        if (localSort === "runtime") {
+          const aRank = backendRank.get(a.backendId) ?? Number.MAX_SAFE_INTEGER;
+          const bRank = backendRank.get(b.backendId) ?? Number.MAX_SAFE_INTEGER;
+          if (aRank !== bRank) return aRank - bRank;
+          const backendCmp = a.backendId.localeCompare(b.backendId);
+          if (backendCmp !== 0) return backendCmp;
+          return a.name.localeCompare(b.name);
+        }
         if (localSort === "size-desc") return b.sizeBytes - a.sizeBytes;
         if (localSort === "size-asc") return a.sizeBytes - b.sizeBytes;
         return a.name.localeCompare(b.name);
       });
-  }, [localModels, taskFilter, backendFilter, localQuery, localSort, runningSet]);
+  }, [
+    localModels,
+    taskFilter,
+    backendFilter,
+    localQuery,
+    localSort,
+    runningSet,
+    backendRank,
+  ]);
 
   const localListSections = useMemo(() => {
     const running: LocalModel[] = [];
@@ -401,13 +442,36 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       });
     }
     if (rest.length > 0) {
-      sections.push({
-        label: showHeaders ? `Models · ${rest.length}` : null,
-        items: rest,
-      });
+      if (localSort === "runtime") {
+        const groups: { backendId: string; items: LocalModel[] }[] = [];
+        for (const m of rest) {
+          const last = groups[groups.length - 1];
+          if (last && last.backendId === m.backendId) {
+            last.items.push(m);
+          } else {
+            groups.push({ backendId: m.backendId, items: [m] });
+          }
+        }
+        const showRuntimeHeaders = showHeaders || groups.length > 1;
+        for (const group of groups) {
+          const runtimeName =
+            backendLabelById.get(group.backendId) ?? group.backendId;
+          sections.push({
+            label: showRuntimeHeaders
+              ? `${runtimeName} · ${group.items.length}`
+              : null,
+            items: group.items,
+          });
+        }
+      } else {
+        sections.push({
+          label: showHeaders ? `Models · ${rest.length}` : null,
+          items: rest,
+        });
+      }
     }
     return sections;
-  }, [filteredLocal, runningSet]);
+  }, [filteredLocal, runningSet, localSort, backendLabelById]);
 
   // Auto-select first visible local model when none is selected
   useEffect(() => {
@@ -473,7 +537,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   }, [backends, localModels, backendCounts]);
 
   const availableBackendOptions = useMemo(() => {
-    const list: { id: string; name: string; variants: string[] }[] = [];
+    const list: BackendOption[] = [];
     for (const c of backends?.catalog ?? []) {
       if (c.category === "router") continue;
       list.push({
@@ -483,7 +547,13 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       });
     }
     for (const cb of backends?.custom ?? []) {
-      list.push({ id: cb.id, name: cb.name, variants: [] });
+      list.push({
+        id: cb.id,
+        name: cb.name,
+        variants: [],
+        isCustom: true,
+        supportedExtensions: cb.supportedExtensions,
+      });
     }
     return list;
   }, [backends]);
@@ -956,6 +1026,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   value={localSort}
                   onChange={(val) => setLocalSort(val as LocalSort)}
                   options={[
+                    { value: "runtime", label: "Runtime" },
                     { value: "name", label: "Name (A–Z)" },
                     { value: "size-desc", label: "Largest" },
                     { value: "size-asc", label: "Smallest" },

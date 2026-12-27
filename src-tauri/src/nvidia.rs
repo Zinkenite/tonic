@@ -24,6 +24,17 @@ pub fn cuda_version() -> Option<i32> {
     static V: OnceLock<Option<i32>> = OnceLock::new();
     *V.get_or_init(|| driver()?.sys_cuda_driver_version().ok())
 }
+pub fn compute_capability() -> Option<(i32, i32)> {
+    static CC: OnceLock<Option<(i32, i32)>> = OnceLock::new();
+    *CC.get_or_init(|| {
+        let cc = driver()?
+            .device_by_index(0)
+            .ok()?
+            .cuda_compute_capability()
+            .ok()?;
+        Some((cc.major, cc.minor))
+    })
+}
 pub fn snapshot(processes: bool) -> Option<(Vec<GpuInfo>, HashMap<u32, u64>)> {
     let api = driver()?;
     let version = api.sys_driver_version().ok();

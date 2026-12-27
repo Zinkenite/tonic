@@ -17,6 +17,8 @@ import {
   Scale,
   Search,
   Sparkles,
+  Star,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
@@ -457,25 +459,37 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
     const installedSummaryBadge = () => {
       if (installedVariants.length === 0) return null;
       if (active.installed) {
+        const badgeText = active.externalDetected
+          ? "Detected"
+          : orderedVariants.length === 1
+            ? "Installed"
+            : `${active.label} installed`;
         return (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-            {active.externalDetected
-              ? "Detected"
-              : `${active.label} installed`}
+          <span
+            title={
+              active.externalDetected
+                ? "Detected on PATH"
+                : `${active.label} installed`
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-400 max-w-[55%] shrink-0"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+            <span className="truncate">{badgeText}</span>
           </span>
         );
       }
       // Active variant is NOT installed, but another variant of this card is
+      const otherText =
+        installedVariants.length === 1
+          ? `${installedVariants[0].label} installed`
+          : `${installedVariants.length} builds installed`;
       return (
         <span
           title={`Installed build(s): ${installedVariants.map((v) => v.label).join(", ")}`}
-          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1a2232] border border-[#2b3850] text-[11px] font-medium text-[#aeb8cb] shrink-0"
+          className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#1a2232] border border-[#2b3850] text-[11px] font-medium text-[#aeb8cb] max-w-[55%] shrink-0"
         >
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-          {installedVariants.length === 1
-            ? `${installedVariants[0].label} installed`
-            : `${installedVariants.length} builds installed`}
+          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+          <span className="truncate">{otherText}</span>
         </span>
       );
     };
@@ -637,16 +651,16 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       >
         <div className="space-y-3">
           {/* Card Header */}
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h3 className="text-base font-semibold text-[#f3f6fb] tracking-tight truncate">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-base font-semibold text-[#f3f6fb] tracking-tight truncate min-w-0">
                 {card.name}
               </h3>
-              <p className="text-[11px] text-[#78849b] mt-0.5 line-clamp-1">
-                {card.subtitle}
-              </p>
+              {installedSummaryBadge()}
             </div>
-            {installedSummaryBadge()}
+            <p className="text-[11px] text-[#78849b] mt-0.5 line-clamp-1">
+              {card.subtitle}
+            </p>
           </div>
 
           {/* Variant Selector Pills (only when multiple variants exist) */}
@@ -738,17 +752,81 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
           )}
 
           {active.installed && !active.externalDetected && (
-            <div className="flex flex-wrap gap-3 text-xs">
-              {card.routable && card.variants.length > 1 && (
-                <button className="text-[#f5a623] cursor-pointer" onClick={() => onDefault(card.id, preferredVariants[card.id] === active.id ? "" : active.id)}>
-                  {preferredVariants[card.id] === active.id ? "Default ? Reset to auto" : "Use as default"}
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {card.routable && card.variants.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onDefault(
+                        card.id,
+                        preferredVariants[card.id] === active.id
+                          ? ""
+                          : active.id
+                      )
+                    }
+                    title={
+                      preferredVariants[card.id] === active.id
+                        ? "Reset to automatic variant selection"
+                        : `Pin ${active.label} as the default build for ${card.name}`
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-medium transition-colors cursor-pointer ${
+                      preferredVariants[card.id] === active.id
+                        ? "bg-[#261e12] hover:bg-[#312616] border-[#f5a623]/30 text-[#f5b038]"
+                        : "bg-[#161d2b] hover:bg-[#1e2738] border-[#243044] hover:border-[#33486b] text-[#c5cfe0] hover:text-[#f3f6fb]"
+                    }`}
+                  >
+                    <Star
+                      className={`w-3 h-3 ${
+                        preferredVariants[card.id] === active.id
+                          ? "fill-[#f5b038] text-[#f5b038]"
+                          : "text-[#f5b038]"
+                      }`}
+                    />
+                    <span>
+                      {preferredVariants[card.id] === active.id
+                        ? "Default · Reset"
+                        : "Use as default"}
+                    </span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onProbe(card.id, active.id)}
+                  title={`Verify ${active.label} executable`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#161d2b] hover:bg-[#1e2738] border border-[#243044] hover:border-[#33486b] text-[11px] font-medium text-[#c5cfe0] hover:text-[#f3f6fb] transition-colors cursor-pointer"
+                >
+                  <Terminal className="w-3 h-3 text-[#8b95aa]" />
+                  <span>Check executable</span>
                 </button>
+              </div>
+              {card.variants.length > 1 && card.autoVariant && (
+                <div className="text-[11px] text-[#6d788e]">
+                  Auto uses{" "}
+                  <span className="font-mono text-[#8f9ab0]">
+                    {card.autoVariant}
+                  </span>
+                </div>
               )}
-              <button className="cursor-pointer text-[#b8c2d4]" onClick={() => onProbe(card.id, active.id)}>Check executable</button>
-              {card.variants.length > 1 && card.autoVariant && <span className="text-[#8b95aa]">Auto uses {card.autoVariant}</span>}
             </div>
           )}
-          {preferredVariants[card.id] && preferredVariants[card.id] !== card.autoVariant && <p className="text-xs text-amber-300">Default {preferredVariants[card.id]} is unavailable. Auto uses {card.autoVariant ?? "no variant"}.</p>}
+          {preferredVariants[card.id] &&
+            preferredVariants[card.id] !== card.autoVariant && (
+              <div className="flex items-start gap-2 p-2 rounded-lg border bg-amber-500/8 border-amber-500/25 text-[11px] leading-snug text-amber-200/90">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-0.5" />
+                <span>
+                  Default{" "}
+                  <span className="font-mono">
+                    {preferredVariants[card.id]}
+                  </span>{" "}
+                  is unavailable. Auto uses{" "}
+                  <span className="font-mono">
+                    {card.autoVariant ?? "no variant"}
+                  </span>
+                  .
+                </span>
+              </div>
+            )}
           {/* Live Variant Runtime Readiness (e.g. CUDA + cuDNN 9 DLL check) */}
           {active.runtimeStatus && (
             <div
@@ -807,21 +885,21 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="pt-3 border-t border-[#1c2433] flex items-center justify-between gap-2">
+        <div className="pt-3 border-t border-[#1c2433] flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
           <div className="flex items-center gap-2.5 text-[11px] text-[#6d788e] min-w-0">
-            <span className="inline-flex items-center gap-1 shrink-0">
-              <Scale className="w-3 h-3 opacity-70" />
-              {card.license}
+            <span className="inline-flex items-center gap-1 min-w-0">
+              <Scale className="w-3 h-3 opacity-70 shrink-0" />
+              <span className="truncate">{card.license}</span>
             </span>
             {active.assetSize && (
               <span className="inline-flex items-center gap-1 font-mono shrink-0">
-                <HardDrive className="w-3 h-3 opacity-70" />
+                <HardDrive className="w-3 h-3 opacity-70 shrink-0" />
                 {formatBytes(active.assetSize)}
               </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0 ml-auto">
             {isBusy ? (
               <button
                 onClick={() => onCancelDownload(dlKey)}

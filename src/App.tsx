@@ -25,7 +25,7 @@ import type {
 } from "./types";
 
 export const App: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<AppTab>("chat");
+  const [activeTab, setActiveTab] = useState<AppTab>("models");
   const [requestedChatModelId, setRequestedChatModelId] = useState<
     string | null
   >(null);

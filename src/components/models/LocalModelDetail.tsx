@@ -23,6 +23,10 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import {
+  getCompatibleBackendSelectOptions,
+  type BackendOption,
+} from "../../lib/backendCompatibility";
+import {
   budget,
   estimateModelMemory,
   getEffectiveMmprojInfo,
@@ -75,6 +79,27 @@ import {
 
 export type DetailTab = "config" | "benchmark" | "audio-test" | "details" | "yaml";
 export type GpuOffloadUiMode = "auto-fit" | "all" | "cpu" | "manual";
+
+const LLAMA_ONLY_FLAGS_RE =
+  /(?:^|\s)(?:-fa|--flash-attn|-ctk|--cache-type-k|-ctv|--cache-type-v|-ngl|--gpu-layers|--n-gpu-layers|--n-cpu-moe|-fit|--fit|-c|--ctx-size|-np)(?:=|\s|$)/;
+
+function stripLlamaOnlyFlagsForStrata(args: string): string {
+  return args
+    .replace(
+      /(?:^|\s)(?:-fa|--flash-attn)(?:=(?:\S+)|\s+(?:on|off|auto|0|1))?(?=\s|$)/gi,
+      " ",
+    )
+    .replace(
+      /(?:^|\s)(?:-fit|--fit)(?:=(?:\S+)|\s+(?:on|off))?(?=\s|$)/gi,
+      " ",
+    )
+    .replace(
+      /(?:^|\s)(?:-ctk|--cache-type-k|-ctv|--cache-type-v|-ngl|--gpu-layers|--n-gpu-layers|--n-cpu-moe|-c|--ctx-size|-np)(?:=|\s+)\S+(?=\s|$)/gi,
+      " ",
+    )
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 const AUDIOCPP_FAMILIES: { value: string; label: string }[] = [
   { value: "qwen3_tts", label: "Qwen3-TTS (qwen3_tts)" },
@@ -403,7 +428,7 @@ interface LocalModelDetailProps {
   onOpenFolder: (path: string) => void;
   onGoToBackends: () => void;
   onChatWithModel?: (modelId: string) => void;
-  availableBackendOptions: { id: string; name: string; variants: string[] }[];
+  availableBackendOptions: BackendOption[];
   onSaveOverride?: (ov: ModelOverride) => Promise<void>;
 }
 
@@ -521,6 +546,11 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const selectedBackendMeta = backends?.catalog.find(
     (c) => c.id === form.formBackend,
   );
+  const compatibleBackendSelectOptions = getCompatibleBackendSelectOptions(
+    model,
+    availableBackendOptions,
+    form.formBackend,
+  );
   const selectedBackendVariants =
     availableBackendOptions.find((b) => b.id === form.formBackend)?.variants ??
     [];
@@ -573,9 +603,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const llamaOnlyFlagsInStrata =
     isRustingStrata &&
     !form.formCustomCmd.trim() &&
-    /(?:^|\s)(?:-fa|--flash-attn|-ctk|--cache-type-k|-ctv|--cache-type-v|-ngl|--gpu-layers|--n-gpu-layers|--n-cpu-moe|-fit|--fit|-c|--ctx-size|-np)(?:=|\s|$)/.test(
-      form.formExtraArgs,
-    );
+    LLAMA_ONLY_FLAGS_RE.test(form.formExtraArgs);
   const cacheConflict =
     supportsLlmFlags &&
     !isRustingStrata &&
@@ -1232,10 +1260,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                         }
                         patch(nextPatch);
                       }}
-                      options={availableBackendOptions.map((b) => ({
-                        value: b.id,
-                        label: b.name,
-                      }))}
+                      options={compatibleBackendSelectOptions}
                     />
                   </div>
 
@@ -1270,6 +1295,34 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                       </p>
                     )}
                   </div>
+
+                  {llamaOnlyFlagsInStrata && (
+                    <div className="sm:col-span-2 flex items-start justify-between gap-2.5 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 leading-snug">
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                        <span>
+                          Additional CLI Arguments still contain{" "}
+                          <span className="font-mono">llama.cpp</span> flags
+                          (such as{" "}
+                          <span className="font-mono">--flash-attn</span>) that
+                          RustingStrata rejects on startup.
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          patch({
+                            formExtraArgs: stripLlamaOnlyFlagsForStrata(
+                              form.formExtraArgs,
+                            ),
+                          })
+                        }
+                        className="shrink-0 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-[11px] font-medium text-rose-100 transition-colors cursor-pointer"
+                      >
+                        Remove flags
+                      </button>
+                    </div>
+                  )}
 
                   {supportsLlmFlags && (
                     <>
@@ -2209,19 +2262,34 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                         className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                       />
                       {llamaOnlyFlagsInStrata && (
-                        <div className="flex items-start gap-2 mt-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 leading-snug">
-                          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
-                          <span>
-                            Detected{" "}
-                            <span className="font-mono">llama.cpp</span> flags
-                            that RustingStrata does not recognize (e.g.{" "}
-                            <span className="font-mono">-fa</span>,{" "}
-                            <span className="font-mono">-ctk</span>,{" "}
-                            <span className="font-mono">-ngl</span>,{" "}
-                            <span className="font-mono">--n-cpu-moe</span>,{" "}
-                            <span className="font-mono">-c</span>). Remove them
-                            before launching.
-                          </span>
+                        <div className="flex items-start justify-between gap-2.5 mt-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 leading-snug">
+                          <div className="flex items-start gap-2">
+                            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                            <span>
+                              Detected{" "}
+                              <span className="font-mono">llama.cpp</span> flags
+                              that RustingStrata does not recognize (e.g.{" "}
+                              <span className="font-mono">--flash-attn</span>,{" "}
+                              <span className="font-mono">-ctk</span>,{" "}
+                              <span className="font-mono">-ngl</span>,{" "}
+                              <span className="font-mono">--n-cpu-moe</span>,{" "}
+                              <span className="font-mono">-c</span>). Remove
+                              them before launching.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              patch({
+                                formExtraArgs: stripLlamaOnlyFlagsForStrata(
+                                  form.formExtraArgs,
+                                ),
+                              })
+                            }
+                            className="shrink-0 px-2.5 py-1 rounded-md bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-[11px] font-medium text-rose-100 transition-colors cursor-pointer"
+                          >
+                            Remove flags
+                          </button>
                         </div>
                       )}
                     </div>

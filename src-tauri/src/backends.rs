@@ -753,11 +753,29 @@ pub async fn install_backend_variant(
             )
         })?;
 
-    let companion_asset = variant.companion_asset_pattern.and_then(|pat| {
+    let mut companion_asset = variant.companion_asset_pattern.and_then(|pat| {
         asset_regex(pat)
             .ok()
             .and_then(|cre| rel.assets.iter().find(|a| cre.is_match(&a.name)).cloned())
     });
+
+    let mut preserve_bundled_nvrtc_dir: Option<PathBuf> = None;
+    if companion_asset.is_none() && backend_id == "rustingstrata" {
+        let rt = crate::llama_swap::inspect_rustingstrata_runtime(state);
+        if rt.has_nvidia_gpu {
+            if rt.nvrtc_path.is_none() {
+                // Auto-bundle compatible NVIDIA NVRTC wheel so CUDA works out of the box
+                // (e.g. CUDA 12.9 / 13.x on Blackwell sm_120 without requiring the full CUDA Toolkit).
+                if let Some(wheel) = resolve_nvidia_nvrtc_wheel(&state.http_client).await {
+                    companion_asset = Some(wheel);
+                }
+            } else if rt.nvrtc_source.as_deref() == Some("RustingStrata (bundled)") {
+                if let Some(dir) = rt.nvrtc_path.as_deref().and_then(Path::parent) {
+                    preserve_bundled_nvrtc_dir = Some(dir.to_path_buf());
+                }
+            }
+        }
+    }
 
     let backends_dir = state
         .settings
@@ -886,6 +904,9 @@ pub async fn install_backend_variant(
     .map_err(|e| format!("Archive extraction task failed: {}", e))?;
 
     extract_res?;
+    if let Some(prev_nvrtc_dir) = preserve_bundled_nvrtc_dir {
+        copy_bundled_nvrtc_dlls(&prev_nvrtc_dir, &stage)?;
+    }
     let executable_path = find_binary_in_dir(&stage, spec.primary_binary)
         .or_else(|| {
             if spec.id == "sherpa-onnx" {
@@ -976,7 +997,197 @@ where
         on_progress(total_bytes, total_bytes);
         return Ok(());
     }
+    if lower.ends_with(".whl") {
+        return extract_nvrtc_dlls_from_wheel(token, asset_path, dest_dir, on_progress);
+    }
     extract_archive_with_progress(token, asset_path, dest_dir, on_progress)
+}
+
+fn copy_bundled_nvrtc_dlls(src_dir: &Path, dest_dir: &Path) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(src_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("nvrtc") && lower.ends_with(".dll") {
+            let target = dest_dir.join(&name);
+            fs::copy(&path, &target)
+                .map_err(|e| format_fs_io_error("Failed to preserve bundled NVRTC", &target, &e))?;
+        }
+    }
+    Ok(())
+}
+
+fn extract_nvrtc_dlls_from_wheel<F>(
+    token: &CancellationToken,
+    wheel_path: &Path,
+    dest_dir: &Path,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64),
+{
+    let file = fs::File::open(wheel_path)
+        .map_err(|e| format_fs_io_error("Failed to open NVRTC wheel", wheel_path, &e))?;
+    let mut archive =
+        zip::ZipArchive::new(file).map_err(|e| format!("Failed to read NVRTC wheel: {e}"))?;
+
+    let mut dll_indices: Vec<(usize, String, u64)> = Vec::new();
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Failed to inspect NVRTC wheel entry: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(fname) = Path::new(entry.name())
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        if lower.starts_with("nvrtc") && lower.ends_with(".dll") {
+            dll_indices.push((i, fname, entry.size()));
+        }
+    }
+
+    let total_bytes: u64 = dll_indices.iter().map(|(_, _, sz)| *sz).sum();
+    let mut extracted_bytes = 0u64;
+    let mut found_main_nvrtc = false;
+    on_progress(0, total_bytes);
+
+    for (idx, fname, _) in dll_indices {
+        if token.is_cancelled() {
+            return Err("Download cancelled".to_string());
+        }
+        let mut entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("Failed to read NVRTC DLL from wheel: {e}"))?;
+        let target = dest_dir.join(&fname);
+        let mut out = fs::File::create(&target)
+            .map_err(|e| format_fs_io_error("Failed to create NVRTC DLL", &target, &e))?;
+        let copied = std::io::copy(&mut entry, &mut out)
+            .map_err(|e| format_fs_io_error("Failed to extract NVRTC DLL", &target, &e))?;
+        extracted_bytes = extracted_bytes.saturating_add(copied);
+        on_progress(extracted_bytes.min(total_bytes), total_bytes);
+        let lower = fname.to_ascii_lowercase();
+        if lower.starts_with("nvrtc64_") && lower.ends_with(".dll") {
+            found_main_nvrtc = true;
+        }
+    }
+
+    if !found_main_nvrtc {
+        return Err("Downloaded NVRTC wheel did not contain nvrtc64_*.dll".into());
+    }
+    on_progress(total_bytes, total_bytes);
+    Ok(())
+}
+
+fn parse_stable_cuda_semver(version: &str) -> Option<(i32, i32, i32)> {
+    let mut parts = version.split('.');
+    let major: i32 = parts.next()?.parse().ok()?;
+    let minor: i32 = parts.next()?.parse().ok()?;
+    let patch_str = parts.next().unwrap_or("0");
+    // Reject prereleases such as "46rc1", "0a1", "1b2", "1.dev0"
+    if parts.next().is_some() || !patch_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let patch: i32 = patch_str.parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn select_nvidia_nvrtc_wheel_from_pypi_json(
+    json: &serde_json::Value,
+    driver_cuda: i32,
+    compute_capability: Option<(i32, i32)>,
+) -> Option<ReleaseAssetInfo> {
+    let driver_major = driver_cuda / 1000;
+    let driver_minor = (driver_cuda % 1000) / 10;
+    let releases = json.get("releases")?.as_object()?;
+
+    let mut best: Option<((i32, i32, i32), ReleaseAssetInfo)> = None;
+    for (ver_str, files_val) in releases {
+        let Some((maj, min, patch)) = parse_stable_cuda_semver(ver_str) else {
+            continue;
+        };
+        if (maj, min) > (driver_major, driver_minor) {
+            continue;
+        }
+        if let Some(cc) = compute_capability {
+            if !crate::llama_swap::nvrtc_supports_compute_capability((maj, min), cc) {
+                continue;
+            }
+        }
+        let Some(files) = files_val.as_array() else {
+            continue;
+        };
+        let wheel = files.iter().find(|f| {
+            let yanked = f.get("yanked").and_then(|v| v.as_bool()).unwrap_or(false);
+            let filename = f.get("filename").and_then(|v| v.as_str()).unwrap_or("");
+            !yanked && filename.ends_with("win_amd64.whl")
+        });
+        let Some(wheel) = wheel else {
+            continue;
+        };
+        let filename = wheel.get("filename")?.as_str()?.to_string();
+        let url = wheel.get("url")?.as_str()?.to_string();
+        let size = wheel.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let candidate = ReleaseAssetInfo {
+            name: filename,
+            download_url: url,
+            size,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_ver, _)| (maj, min, patch) > *best_ver)
+        {
+            best = Some(((maj, min, patch), candidate));
+        }
+    }
+    best.map(|(_, asset)| asset)
+}
+
+async fn fetch_nvidia_nvrtc_wheel_for_pkg(
+    client: &reqwest::Client,
+    package_name: &str,
+    driver_cuda: i32,
+    compute_capability: Option<(i32, i32)>,
+) -> Option<ReleaseAssetInfo> {
+    let url = format!("https://pypi.org/pypi/{package_name}/json");
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: serde_json::Value = resp.json().await.ok()?;
+    select_nvidia_nvrtc_wheel_from_pypi_json(&json, driver_cuda, compute_capability)
+}
+
+async fn resolve_nvidia_nvrtc_wheel(client: &reqwest::Client) -> Option<ReleaseAssetInfo> {
+    let driver_cuda = crate::nvidia::cuda_version()?;
+    let cc = crate::nvidia::compute_capability();
+    let driver_major = driver_cuda / 1000;
+    let is_pre_turing = cc.is_some_and(|(m, n)| m < 7 || (m == 7 && n < 5));
+
+    if driver_major >= 13 && !is_pre_turing {
+        if let Some(wheel) =
+            fetch_nvidia_nvrtc_wheel_for_pkg(client, "nvidia-cuda-nvrtc", driver_cuda, cc).await
+        {
+            return Some(wheel);
+        }
+    }
+    fetch_nvidia_nvrtc_wheel_for_pkg(client, "nvidia-cuda-nvrtc-cu12", driver_cuda, cc).await
 }
 
 pub fn uninstall_backend_variant(
@@ -1239,15 +1450,35 @@ pub fn find_installed_cuda_runtime_dirs_with_labels(
         return Vec::new();
     };
     let prefix = format!("cuda-{}", cuda_major);
+    let mut matching: Vec<_> = installed
+        .values()
+        .filter(|rec| {
+            let lower_var = rec.variant_id.to_ascii_lowercase();
+            lower_var == prefix
+                || lower_var.starts_with(&format!("{}.", prefix))
+                || lower_var == format!("cuda{}", cuda_major)
+        })
+        .collect();
+    // Prefer newer CUDA minor versions first (e.g. cuda-12.8 before cuda-12.4)
+    matching.sort_by(|a, b| {
+        let parse_minor = |v: &str| -> u32 {
+            v.split('.')
+                .nth(1)
+                .and_then(|s| {
+                    s.chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse()
+                        .ok()
+                })
+                .unwrap_or(0)
+        };
+        parse_minor(&b.variant_id)
+            .cmp(&parse_minor(&a.variant_id))
+            .then_with(|| a.backend_id.cmp(&b.backend_id))
+    });
     let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-    for rec in installed.values() {
-        let lower_var = rec.variant_id.to_ascii_lowercase();
-        let matches_major = lower_var == prefix
-            || lower_var.starts_with(&format!("{}.", prefix))
-            || lower_var == format!("cuda{}", cuda_major);
-        if !matches_major {
-            continue;
-        }
+    for rec in matching {
         if let Some(parent) = Path::new(&rec.executable_path).parent() {
             if parent.is_dir() && !dirs.iter().any(|(_, d)| d == parent) {
                 dirs.push((rec.backend_id.clone(), parent.to_path_buf()));
@@ -1699,5 +1930,113 @@ mod ranking_tests {
         assert!(output.len() > 65_000);
         let caps = parse_cli_caps_from_help(&output);
         assert!(caps.supports_kv_quant);
+    }
+
+    #[test]
+    fn selects_compatible_nvidia_nvrtc_wheel_from_pypi_metadata() {
+        let pypi_cu12 = serde_json::json!({
+            "releases": {
+                "12.4.127": [{
+                    "filename": "nvidia_cuda_nvrtc_cu12-12.4.127-py3-none-win_amd64.whl",
+                    "url": "https://example.invalid/12.4.127.whl",
+                    "size": 25000000,
+                    "yanked": false
+                }],
+                "12.9.86": [{
+                    "filename": "nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl",
+                    "url": "https://example.invalid/12.9.86.whl",
+                    "size": 72000000,
+                    "yanked": false
+                }]
+            }
+        });
+        let pypi_cu13 = serde_json::json!({
+            "releases": {
+                "13.0.88": [{
+                    "filename": "nvidia_cuda_nvrtc-13.0.88-py3-none-win_amd64.whl",
+                    "url": "https://example.invalid/13.0.88.whl",
+                    "size": 45000000,
+                    "yanked": false
+                }],
+                "13.4.46rc1": [{
+                    "filename": "nvidia_cuda_nvrtc-13.4.46rc1-py3-none-win_amd64.whl",
+                    "url": "https://example.invalid/13.4.46rc1.whl",
+                    "size": 46000000,
+                    "yanked": false
+                }],
+                "13.5.79": [{
+                    "filename": "nvidia_cuda_nvrtc-13.5.79-py3-none-win_amd64.whl",
+                    "url": "https://example.invalid/13.5.79.whl",
+                    "size": 48000000,
+                    "yanked": false
+                }]
+            }
+        });
+
+        // Blackwell sm_120 on CUDA 12.9 driver picks 12.9.86 (rejects 12.4.127)
+        let cu12_pick = select_nvidia_nvrtc_wheel_from_pypi_json(&pypi_cu12, 12090, Some((12, 0)))
+            .expect("should pick 12.9.86 for sm_120");
+        assert_eq!(
+            cu12_pick.name,
+            "nvidia_cuda_nvrtc_cu12-12.9.86-py3-none-win_amd64.whl"
+        );
+
+        // Blackwell sm_120 on old CUDA 12.4 driver finds no compatible NVRTC
+        assert!(
+            select_nvidia_nvrtc_wheel_from_pypi_json(&pypi_cu12, 12040, Some((12, 0))).is_none()
+        );
+
+        // Driver CUDA 13.4 caps at 13.0.88 (skips 13.4.46rc1 prerelease and 13.5.79 > driver)
+        let cu13_pick = select_nvidia_nvrtc_wheel_from_pypi_json(&pypi_cu13, 13040, Some((12, 0)))
+            .expect("should pick 13.0.88");
+        assert_eq!(
+            cu13_pick.name,
+            "nvidia_cuda_nvrtc-13.0.88-py3-none-win_amd64.whl"
+        );
+
+        // Pascal sm_61 rejects CUDA 13 wheels
+        assert!(
+            select_nvidia_nvrtc_wheel_from_pypi_json(&pypi_cu13, 13050, Some((6, 1))).is_none()
+        );
+    }
+
+    #[test]
+    fn extracts_only_nvrtc_dlls_flat_from_wheel() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let wheel_path = dir
+            .path()
+            .join("nvidia_cuda_nvrtc-13.0.88-py3-none-win_amd64.whl");
+        let dest_dir = dir.path().join("stage");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        {
+            let f = fs::File::create(&wheel_path).unwrap();
+            let mut z = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default();
+            z.start_file("nvidia/cu13/bin/x86_64/nvrtc64_130_0.dll", opts)
+                .unwrap();
+            z.write_all(b"nvrtc-main").unwrap();
+            z.start_file("nvidia/cu13/bin/x86_64/nvrtc-builtins64_130.dll", opts)
+                .unwrap();
+            z.write_all(b"nvrtc-builtins").unwrap();
+            z.start_file("nvidia_cuda_nvrtc-13.0.88.dist-info/METADATA", opts)
+                .unwrap();
+            z.write_all(b"metadata").unwrap();
+            z.finish().unwrap();
+        }
+
+        let token = CancellationToken::new();
+        stage_downloaded_asset(
+            &token,
+            &wheel_path,
+            &dest_dir,
+            "rustingstrata.exe",
+            |_, _| {},
+        )
+        .expect("should extract nvrtc dlls");
+        assert!(dest_dir.join("nvrtc64_130_0.dll").is_file());
+        assert!(dest_dir.join("nvrtc-builtins64_130.dll").is_file());
+        assert!(!dest_dir.join("METADATA").exists());
     }
 }

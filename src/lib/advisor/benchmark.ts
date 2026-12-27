@@ -240,8 +240,10 @@ export function computeAppliedOptionDraft(params: {
         if (!isRustingStrata) nextArgs = stripCliFlag(nextArgs, FLASH_STRIP_RE);
       } else if (opt.value === "f16_no_flash") {
         nextKv = "";
-        nextArgs =
-          `${stripCliFlag(nextArgs, FLASH_STRIP_RE)} --flash-attn off`.trim();
+        if (!isRustingStrata) {
+          nextArgs =
+            `${stripCliFlag(nextArgs, FLASH_STRIP_RE)} --flash-attn off`.trim();
+        }
       } else if (
         opt.value === "q8_0" ||
         opt.value === "q4_0" ||

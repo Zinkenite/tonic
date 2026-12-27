@@ -308,13 +308,20 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                     .and_then(|o| o.gpu_backend.as_deref());
                 let needs_cuda_env = m.gpu_layers != Some(0)
                     && !matches!(explicit_gpu_backend, Some("vulkan" | "hip"));
-                let env = if needs_cuda_env {
-                    build_rustingstrata_env(state)
+                let (env, fallback_gpu_backend) = if needs_cuda_env {
+                    let rt = inspect_rustingstrata_runtime(state);
+                    let fallback =
+                        if explicit_gpu_backend.is_none() && rt.should_fallback_to_vulkan() {
+                            Some("vulkan")
+                        } else {
+                            None
+                        };
+                    (build_rustingstrata_env_from_status(&rt), fallback)
                 } else {
-                    Vec::new()
+                    (Vec::new(), None)
                 };
                 (
-                    build_rustingstrata_server_cmd(&bin_path, &m),
+                    build_rustingstrata_server_cmd(&bin_path, &m, fallback_gpu_backend),
                     None,
                     Some("/health".to_string()),
                     env,
@@ -478,7 +485,11 @@ fn build_llama_server_cmd(
     parts.join(" ")
 }
 
-fn build_rustingstrata_server_cmd(bin_path: &str, m: &crate::models::LocalModel) -> String {
+fn build_rustingstrata_server_cmd(
+    bin_path: &str,
+    m: &crate::models::LocalModel,
+    fallback_gpu_backend: Option<&str>,
+) -> String {
     let strata = m.rustingstrata.as_ref();
     let mut parts = vec![format!("\"{}\"", bin_path), "serve".to_string()];
     if !extra_args_has_flag(&m.extra_args, &["--addr"]) {
@@ -497,7 +508,10 @@ fn build_rustingstrata_server_cmd(bin_path: &str, m: &crate::models::LocalModel)
         }
     }
     if !is_cpu && !extra_args_has_flag(&m.extra_args, &["--backend"]) {
-        if let Some(gpu_backend) = strata.and_then(|o| o.gpu_backend.as_deref()) {
+        let effective_gpu_backend = strata
+            .and_then(|o| o.gpu_backend.as_deref())
+            .or(fallback_gpu_backend);
+        if let Some(gpu_backend) = effective_gpu_backend {
             if matches!(gpu_backend, "cuda" | "vulkan" | "hip") {
                 parts.push(format!("--backend {gpu_backend}"));
             }
@@ -1842,14 +1856,26 @@ fn collect_standard_windows_cuda_dirs(cuda_major: &str) -> Vec<PathBuf> {
         let cuda_root = PathBuf::from(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA");
         if let Ok(entries) = fs::read_dir(&cuda_root) {
             let prefix = format!("v{}.", cuda_major);
+            let mut matched: Vec<(u32, PathBuf)> = Vec::new();
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                if name.starts_with(&prefix) {
+                if let Some(rest) = name.strip_prefix(&prefix) {
+                    let minor = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit())
+                        .collect::<String>()
+                        .parse::<u32>()
+                        .unwrap_or(0);
                     let bin = entry.path().join("bin");
                     if bin.is_dir() {
-                        dirs.push(bin);
+                        matched.push((minor, bin));
                     }
                 }
+            }
+            // Prefer newer CUDA minor versions (e.g. v12.9 / v12.8 before v12.4)
+            matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, bin) in matched {
+                dirs.push(bin);
             }
         }
         let cudnn_root = PathBuf::from(r"C:\Program Files\NVIDIA\CUDNN");
@@ -2025,26 +2051,84 @@ fn build_sherpa_onnx_runtime_args(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatibleNvrtc {
+    pub version: (i32, i32),
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustingStrataRuntimeStatus {
     pub has_nvidia_gpu: bool,
     pub has_any_gpu: bool,
+    pub compute_capability: Option<(i32, i32)>,
     pub nvrtc_path: Option<PathBuf>,
+    pub nvrtc_version: Option<(i32, i32)>,
     pub nvrtc_source: Option<String>,
     pub needs_env_override: bool,
+    pub incompatible_nvrtc: Option<IncompatibleNvrtc>,
 }
 
 impl RustingStrataRuntimeStatus {
+    /// When an NVIDIA GPU is present, no compatible NVRTC was found, and an
+    /// incompatible NVRTC exists (e.g. NVRTC 12.4 on a Blackwell `sm_120` GPU),
+    /// explicitly selecting `--backend vulkan` in Auto mode prevents
+    /// `rustingstrata.exe` from loading the incompatible NVRTC from `PATH` and
+    /// failing with `NVRTC error 5`.
+    pub fn should_fallback_to_vulkan(&self) -> bool {
+        self.has_nvidia_gpu && self.nvrtc_path.is_none() && self.incompatible_nvrtc.is_some()
+    }
+
+    fn incompatible_nvrtc_detail(&self, incompat: &IncompatibleNvrtc) -> String {
+        let (nv_maj, nv_min) = incompat.version;
+        let arch = self
+            .compute_capability
+            .map(|(m, n)| format!("sm_{m}{n}"))
+            .unwrap_or_else(|| "this GPU".to_string());
+        if self.compute_capability.is_some_and(|(m, _)| m >= 10) {
+            format!(
+                "found NVRTC {nv_maj}.{nv_min} ({}) which does not support {arch} (requires CUDA 12.8+ / 13.x NVRTC)",
+                incompat.source
+            )
+        } else if nv_maj >= 13
+            && self
+                .compute_capability
+                .is_some_and(|(m, n)| m < 7 || (m == 7 && n < 5))
+        {
+            format!(
+                "found NVRTC {nv_maj}.{nv_min} ({}) which dropped {arch} support (requires CUDA 12.x NVRTC)",
+                incompat.source
+            )
+        } else {
+            format!(
+                "found incompatible NVRTC {nv_maj}.{nv_min} ({}) for {arch}",
+                incompat.source
+            )
+        }
+    }
+
     pub fn to_variant_runtime_status(&self) -> crate::backends::VariantRuntimeStatus {
         if self.has_nvidia_gpu {
             if let Some(src) = &self.nvrtc_source {
+                let ver = self
+                    .nvrtc_version
+                    .map(|(maj, min)| format!(" {maj}.{min}"))
+                    .unwrap_or_default();
                 let message = if self.needs_env_override {
-                    format!("CUDA ready — NVRTC auto-detected from {src}.")
+                    format!("CUDA ready — NVRTC{ver} auto-detected from {src}.")
                 } else {
-                    format!("CUDA ready — NVRTC detected ({src}).")
+                    format!("CUDA ready — NVRTC{ver} detected ({src}).")
                 };
                 crate::backends::VariantRuntimeStatus {
                     level: "ready".into(),
                     message,
+                }
+            } else if let Some(incompat) = &self.incompatible_nvrtc {
+                crate::backends::VariantRuntimeStatus {
+                    level: "ready".into(),
+                    message: format!(
+                        "Vulkan ready — {}; auto-falling back to Vulkan.",
+                        self.incompatible_nvrtc_detail(incompat)
+                    ),
                 }
             } else {
                 crate::backends::VariantRuntimeStatus {
@@ -2069,11 +2153,20 @@ impl RustingStrataRuntimeStatus {
     pub fn probe_summary(&self) -> String {
         if self.has_nvidia_gpu {
             if let Some(src) = &self.nvrtc_source {
+                let ver = self
+                    .nvrtc_version
+                    .map(|(maj, min)| format!(" {maj}.{min}"))
+                    .unwrap_or_default();
                 if self.needs_env_override {
-                    format!("CUDA ready (NVRTC auto-detected from {src}).")
+                    format!("CUDA ready (NVRTC{ver} auto-detected from {src}).")
                 } else {
-                    format!("CUDA ready (NVRTC detected via {src}).")
+                    format!("CUDA ready (NVRTC{ver} detected via {src}).")
                 }
+            } else if let Some(incompat) = &self.incompatible_nvrtc {
+                format!(
+                    "Vulkan fallback ({}).",
+                    self.incompatible_nvrtc_detail(incompat)
+                )
             } else {
                 "No CUDA NVRTC found — will run on GPU via Vulkan.".to_string()
             }
@@ -2085,33 +2178,161 @@ impl RustingStrataRuntimeStatus {
     }
 }
 
-fn inspect_rustingstrata_nvrtc_in_dirs(
+/// Returns whether an NVRTC `(major, minor)` version can compile PTX/SASS for
+/// a GPU with CUDA compute capability `(cc_major, cc_minor)`.
+pub(crate) fn nvrtc_supports_compute_capability(nvrtc: (i32, i32), cc: (i32, i32)) -> bool {
+    let (nv_maj, nv_min) = nvrtc;
+    let (cc_maj, cc_min) = cc;
+    if cc_maj >= 10 {
+        // Blackwell (sm_100 / sm_120 / sm_121) requires CUDA / NVRTC 12.8+
+        return nv_maj > 12 || (nv_maj == 12 && nv_min >= 8);
+    }
+    if cc_maj < 7 || (cc_maj == 7 && cc_min < 5) {
+        // CUDA 13.0+ dropped Maxwell / Pascal / Volta (< sm_75)
+        return nv_maj < 13;
+    }
+    if cc_maj == 9 || (cc_maj == 8 && cc_min >= 9) {
+        // Hopper (sm_90) / Ada (sm_89) require CUDA / NVRTC 11.8+
+        return nv_maj > 11 || (nv_maj == 11 && nv_min >= 8);
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+fn probe_nvrtc_dll_version_uncached(path: &Path) -> Option<(i32, i32)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{PCSTR, PCWSTR};
+    use windows::Win32::Foundation::FreeLibrary;
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    };
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide` is NUL-terminated; handle is freed before returning;
+    // `nvrtcVersion` is a standard C ABI function writing two `i32`s.
+    unsafe {
+        let handle = LoadLibraryExW(
+            PCWSTR(wide.as_ptr()),
+            None,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+        )
+        .or_else(|_| LoadLibraryW(PCWSTR(wide.as_ptr())))
+        .ok()?;
+        let result =
+            GetProcAddress(handle, PCSTR(c"nvrtcVersion".as_ptr().cast())).and_then(|proc_addr| {
+                let func: unsafe extern "C" fn(*mut i32, *mut i32) -> i32 =
+                    std::mem::transmute(proc_addr);
+                let mut major = 0i32;
+                let mut minor = 0i32;
+                let rc = func(&mut major, &mut minor);
+                if rc == 0 && major > 0 {
+                    Some((major, minor))
+                } else {
+                    None
+                }
+            });
+        let _ = FreeLibrary(handle);
+        result
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn probe_nvrtc_dll_version_uncached(_path: &Path) -> Option<(i32, i32)> {
+    None
+}
+
+fn probe_nvrtc_dll_version(path: &Path) -> Option<(i32, i32)> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type CacheKey = (PathBuf, u64, u128);
+    type NvrtcVersionCache = Mutex<HashMap<CacheKey, Option<(i32, i32)>>>;
+    static CACHE: OnceLock<NvrtcVersionCache> = OnceLock::new();
+
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), meta.len(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(&cached) = guard.get(&key) {
+            return cached;
+        }
+    }
+    let version = probe_nvrtc_dll_version_uncached(path);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, version);
+    }
+    version
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_rustingstrata_nvrtc_in_dirs<F>(
     has_nvidia_gpu: bool,
     has_any_gpu: bool,
     prefer_cuda_13: bool,
+    compute_capability: Option<(i32, i32)>,
     env_nvrtc: Option<&Path>,
+    bundled_dirs: &[PathBuf],
     system_dirs: &[PathBuf],
     standard_cuda_dirs: &[PathBuf],
     tonic_cuda_dirs: &[(String, PathBuf)],
-) -> RustingStrataRuntimeStatus {
+    probe_version: F,
+) -> RustingStrataRuntimeStatus
+where
+    F: Fn(&Path) -> Option<(i32, i32)>,
+{
     if !has_nvidia_gpu {
         return RustingStrataRuntimeStatus {
             has_nvidia_gpu,
             has_any_gpu,
+            compute_capability,
             nvrtc_path: None,
+            nvrtc_version: None,
             nvrtc_source: None,
             needs_env_override: false,
+            incompatible_nvrtc: None,
         };
     }
 
-    if let Some(p) = env_nvrtc.filter(|p| p.is_file()) {
-        return RustingStrataRuntimeStatus {
+    let mut first_incompatible: Option<IncompatibleNvrtc> = None;
+    let mut check_candidate = |candidate: PathBuf,
+                               source: String,
+                               needs_env_override: bool|
+     -> Option<RustingStrataRuntimeStatus> {
+        let ver = probe_version(&candidate);
+        if let (Some(cc), Some(v)) = (compute_capability, ver) {
+            if !nvrtc_supports_compute_capability(v, cc) {
+                if first_incompatible.is_none() {
+                    first_incompatible = Some(IncompatibleNvrtc { version: v, source });
+                }
+                return None;
+            }
+        }
+        Some(RustingStrataRuntimeStatus {
             has_nvidia_gpu,
             has_any_gpu,
-            nvrtc_path: Some(p.to_path_buf()),
-            nvrtc_source: Some("STRATA_NVRTC".to_string()),
-            needs_env_override: false,
-        };
+            compute_capability,
+            nvrtc_path: Some(candidate),
+            nvrtc_version: ver,
+            nvrtc_source: Some(source),
+            needs_env_override,
+            incompatible_nvrtc: None,
+        })
+    };
+
+    if let Some(p) = env_nvrtc.filter(|p| p.is_file()) {
+        if let Some(status) = check_candidate(p.to_path_buf(), "STRATA_NVRTC".to_string(), false) {
+            return status;
+        }
     }
 
     let dll_names: [&str; 2] = if prefer_cuda_13 {
@@ -2121,26 +2342,39 @@ fn inspect_rustingstrata_nvrtc_in_dirs(
     };
 
     for dll in dll_names {
-        if let Some(dir) = find_dll_in_dirs(system_dirs, dll) {
-            return RustingStrataRuntimeStatus {
-                has_nvidia_gpu,
-                has_any_gpu,
-                nvrtc_path: Some(dir.join(dll)),
-                nvrtc_source: Some("system PATH / CUDA_PATH".to_string()),
-                needs_env_override: false,
-            };
+        for dir in bundled_dirs {
+            let candidate = dir.join(dll);
+            if candidate.is_file() {
+                if let Some(status) =
+                    check_candidate(candidate, "RustingStrata (bundled)".to_string(), true)
+                {
+                    return status;
+                }
+            }
         }
     }
 
     for dll in dll_names {
-        if let Some(dir) = find_dll_in_dirs(standard_cuda_dirs, dll) {
-            return RustingStrataRuntimeStatus {
-                has_nvidia_gpu,
-                has_any_gpu,
-                nvrtc_path: Some(dir.join(dll)),
-                nvrtc_source: Some("CUDA Toolkit".to_string()),
-                needs_env_override: true,
-            };
+        for dir in system_dirs {
+            let candidate = dir.join(dll);
+            if candidate.is_file() {
+                if let Some(status) =
+                    check_candidate(candidate, "system PATH / CUDA_PATH".to_string(), false)
+                {
+                    return status;
+                }
+            }
+        }
+    }
+
+    for dll in dll_names {
+        for dir in standard_cuda_dirs {
+            let candidate = dir.join(dll);
+            if candidate.is_file() {
+                if let Some(status) = check_candidate(candidate, "CUDA Toolkit".to_string(), true) {
+                    return status;
+                }
+            }
         }
     }
 
@@ -2148,13 +2382,9 @@ fn inspect_rustingstrata_nvrtc_in_dirs(
         for (label, dir) in tonic_cuda_dirs {
             let candidate = dir.join(dll);
             if candidate.is_file() {
-                return RustingStrataRuntimeStatus {
-                    has_nvidia_gpu,
-                    has_any_gpu,
-                    nvrtc_path: Some(candidate),
-                    nvrtc_source: Some(label.clone()),
-                    needs_env_override: true,
-                };
+                if let Some(status) = check_candidate(candidate, label.clone(), true) {
+                    return status;
+                }
             }
         }
     }
@@ -2162,14 +2392,18 @@ fn inspect_rustingstrata_nvrtc_in_dirs(
     RustingStrataRuntimeStatus {
         has_nvidia_gpu,
         has_any_gpu,
+        compute_capability,
         nvrtc_path: None,
+        nvrtc_version: None,
         nvrtc_source: None,
         needs_env_override: false,
+        incompatible_nvrtc: first_incompatible,
     }
 }
 
 pub fn inspect_rustingstrata_runtime(state: &AppState) -> RustingStrataRuntimeStatus {
     let cuda_ver = crate::nvidia::cuda_version();
+    let compute_capability = crate::nvidia::compute_capability();
     let has_nvidia_gpu = cuda_ver.is_some();
     let has_any_gpu = has_nvidia_gpu
         || state
@@ -2183,6 +2417,24 @@ pub fn inspect_rustingstrata_runtime(state: &AppState) -> RustingStrataRuntimeSt
     let env_nvrtc = std::env::var_os("STRATA_NVRTC")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
+
+    let mut bundled_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(installed) = state.installed_backends.lock() {
+        for rec in installed.values() {
+            if rec.backend_id != "rustingstrata" {
+                continue;
+            }
+            if let Some(parent) = Path::new(&rec.executable_path).parent() {
+                if parent.is_dir() && !bundled_dirs.iter().any(|d| paths_equal(d, parent)) {
+                    bundled_dirs.push(parent.to_path_buf());
+                }
+            }
+            let install_dir = PathBuf::from(&rec.install_dir);
+            if install_dir.is_dir() && !bundled_dirs.iter().any(|d| paths_equal(d, &install_dir)) {
+                bundled_dirs.push(install_dir);
+            }
+        }
+    }
 
     let mut system_dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
@@ -2225,17 +2477,21 @@ pub fn inspect_rustingstrata_runtime(state: &AppState) -> RustingStrataRuntimeSt
         has_nvidia_gpu,
         has_any_gpu,
         prefer_cuda_13,
+        compute_capability,
         env_nvrtc.as_deref(),
+        &bundled_dirs,
         &system_dirs,
         &standard_cuda_dirs,
         &tonic_cuda_dirs,
+        probe_nvrtc_dll_version,
     )
 }
 
-pub(crate) fn build_rustingstrata_env(state: &AppState) -> Vec<String> {
-    let status = inspect_rustingstrata_runtime(state);
+pub(crate) fn build_rustingstrata_env_from_status(
+    status: &RustingStrataRuntimeStatus,
+) -> Vec<String> {
     if status.needs_env_override {
-        if let Some(path) = status.nvrtc_path {
+        if let Some(path) = &status.nvrtc_path {
             let mut env = vec![format!("STRATA_NVRTC={}", path.to_string_lossy())];
             if let Some(dir) = path.parent() {
                 let dir_str = dir.to_string_lossy();
@@ -2696,7 +2952,7 @@ mod tests {
         };
 
         let bin = "C:\\Program Files\\Tonic\\backends\\rustingstrata\\win-x64\\rustingstrata.exe";
-        let cmd = build_rustingstrata_server_cmd(bin, &base_model);
+        let cmd = build_rustingstrata_server_cmd(bin, &base_model, None);
         assert!(cmd.starts_with(&format!("\"{}\" serve ", bin)));
         assert!(cmd.contains("--addr 127.0.0.1:${PORT}"));
         assert!(cmd.contains("--model \"C:\\My Models\\Qwen 3.6\\Qwen3.6-35B-A3B.gguf\""));
@@ -2708,14 +2964,19 @@ mod tests {
         assert!(cmd.contains("--kv q8"));
         assert!(cmd.contains(&format!("--mmproj \"{}\"", tmp.to_string_lossy())));
 
+        // Fallback GPU backend applies only when model is on Auto (no explicit gpu_backend)
+        let fallback_cmd = build_rustingstrata_server_cmd(bin, &base_model, Some("vulkan"));
+        assert!(fallback_cmd.contains("--backend vulkan"));
+
         // CPU-only mode uses --fast-cpu, q4_0 maps to --kv q4, and disabled mmproj emits --mmproj none
         let mut cpu_model = base_model.clone();
         cpu_model.gpu_layers = Some(0);
         cpu_model.kv_cache_preset = Some("q4_0".into());
         cpu_model.mmproj_path = Some(String::new());
-        let cpu_cmd = build_rustingstrata_server_cmd(bin, &cpu_model);
+        let cpu_cmd = build_rustingstrata_server_cmd(bin, &cpu_model, Some("vulkan"));
         assert!(cpu_cmd.contains("--fast-cpu"));
         assert!(!cpu_cmd.contains("--gpu"));
+        assert!(!cpu_cmd.contains("--backend vulkan"));
         assert!(cpu_cmd.contains("--kv q4"));
         assert!(cpu_cmd.contains("--mmproj none"));
 
@@ -2730,7 +2991,7 @@ mod tests {
             ple_rows: Some("ram".into()),
             arena: Some(true),
         });
-        let tuned_cmd = build_rustingstrata_server_cmd(bin, &tuned);
+        let tuned_cmd = build_rustingstrata_server_cmd(bin, &tuned, None);
         assert!(tuned_cmd.contains("--gpu"));
         assert!(tuned_cmd.contains("--backend vulkan"));
         assert!(tuned_cmd.contains("--kv q2"));
@@ -2745,7 +3006,7 @@ mod tests {
         custom.extra_args =
             "--backend cuda --kv turbo4 --ctx 8192 --mmproj none --kv-host 16 --vram-margin 256 --mtp 0 --ple-rows disk"
                 .into();
-        let custom_cmd = build_rustingstrata_server_cmd(bin, &custom);
+        let custom_cmd = build_rustingstrata_server_cmd(bin, &custom, Some("vulkan"));
         assert!(custom_cmd.contains("--backend cuda"));
         assert!(!custom_cmd.contains("--backend vulkan"));
         assert!(custom_cmd.contains("--kv turbo4"));
@@ -2859,36 +3120,129 @@ mod tests {
             std::env::temp_dir().join(format!("tonic-strata-nvrtc-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let whisper_dir = root.join("whisper-cuda");
+        let cuda128_dir = root.join("cuda-12.8");
         fs::create_dir_all(&whisper_dir).unwrap();
-        let nvrtc = whisper_dir.join("nvrtc64_120_0.dll");
-        fs::write(&nvrtc, b"stub").unwrap();
+        fs::create_dir_all(&cuda128_dir).unwrap();
+        let nvrtc_124 = whisper_dir.join("nvrtc64_120_0.dll");
+        let nvrtc_128 = cuda128_dir.join("nvrtc64_120_0.dll");
+        fs::write(&nvrtc_124, b"stub").unwrap();
+        fs::write(&nvrtc_128, b"stub").unwrap();
 
+        let probe_124 = |p: &Path| {
+            if p == nvrtc_128 {
+                Some((12, 8))
+            } else {
+                Some((12, 4))
+            }
+        };
+
+        // On Ada (sm_89), NVRTC 12.4 is compatible
         let status = inspect_rustingstrata_nvrtc_in_dirs(
             true,
             true,
             true,
+            Some((8, 9)),
             None,
             &[],
             &[],
+            &[],
             &[("whisper.cpp".to_string(), whisper_dir.clone())],
+            probe_124,
         );
-        assert_eq!(status.nvrtc_path.as_deref(), Some(nvrtc.as_path()));
+        assert_eq!(status.nvrtc_path.as_deref(), Some(nvrtc_124.as_path()));
+        assert_eq!(status.nvrtc_version, Some((12, 4)));
         assert_eq!(status.nvrtc_source.as_deref(), Some("whisper.cpp"));
         assert!(status.needs_env_override);
+        assert!(!status.should_fallback_to_vulkan());
         assert!(status
             .to_variant_runtime_status()
             .message
             .contains("whisper.cpp"));
 
-        // When on system PATH, no env override is needed
+        // On Blackwell (sm_120), NVRTC 12.4 is rejected and falls back to Vulkan
+        let blackwell_incompat = inspect_rustingstrata_nvrtc_in_dirs(
+            true,
+            true,
+            true,
+            Some((12, 0)),
+            None,
+            &[],
+            &[],
+            &[],
+            &[("whisper.cpp".to_string(), whisper_dir.clone())],
+            probe_124,
+        );
+        assert!(blackwell_incompat.nvrtc_path.is_none());
+        assert!(blackwell_incompat.should_fallback_to_vulkan());
+        assert_eq!(
+            blackwell_incompat
+                .incompatible_nvrtc
+                .as_ref()
+                .map(|i| i.version),
+            Some((12, 4))
+        );
+        let msg = blackwell_incompat.to_variant_runtime_status().message;
+        assert!(msg.contains("sm_120"));
+        assert!(msg.contains("12.8+"));
+        assert!(msg.contains("Vulkan"));
+
+        // Bundled NVRTC 12.8 takes precedence over system PATH NVRTC 12.4 with env override
+        let bundled_status = inspect_rustingstrata_nvrtc_in_dirs(
+            true,
+            true,
+            true,
+            Some((12, 0)),
+            None,
+            std::slice::from_ref(&cuda128_dir),
+            std::slice::from_ref(&whisper_dir),
+            &[],
+            &[],
+            probe_124,
+        );
+        assert_eq!(
+            bundled_status.nvrtc_path.as_deref(),
+            Some(nvrtc_128.as_path())
+        );
+        assert_eq!(
+            bundled_status.nvrtc_source.as_deref(),
+            Some("RustingStrata (bundled)")
+        );
+        assert!(bundled_status.needs_env_override);
+        assert!(!bundled_status.should_fallback_to_vulkan());
+
+        // On Blackwell (sm_120), skips incompatible 12.4 in PATH and picks 12.8 from CUDA Toolkit
+        let blackwell_upgrade = inspect_rustingstrata_nvrtc_in_dirs(
+            true,
+            true,
+            true,
+            Some((12, 0)),
+            None,
+            &[],
+            std::slice::from_ref(&whisper_dir),
+            std::slice::from_ref(&cuda128_dir),
+            &[],
+            probe_124,
+        );
+        assert_eq!(
+            blackwell_upgrade.nvrtc_path.as_deref(),
+            Some(nvrtc_128.as_path())
+        );
+        assert_eq!(blackwell_upgrade.nvrtc_version, Some((12, 8)));
+        assert!(blackwell_upgrade.needs_env_override);
+        assert!(!blackwell_upgrade.should_fallback_to_vulkan());
+
+        // When on system PATH and compatible, no env override is needed
         let sys_status = inspect_rustingstrata_nvrtc_in_dirs(
             true,
             true,
             false,
+            Some((8, 9)),
             None,
+            &[],
             std::slice::from_ref(&whisper_dir),
             &[],
             &[],
+            probe_124,
         );
         assert!(!sys_status.needs_env_override);
         assert_eq!(
@@ -2897,9 +3251,21 @@ mod tests {
         );
 
         // When missing on NVIDIA, falls back cleanly to Vulkan
-        let fallback = inspect_rustingstrata_nvrtc_in_dirs(true, true, true, None, &[], &[], &[]);
+        let fallback = inspect_rustingstrata_nvrtc_in_dirs(
+            true,
+            true,
+            true,
+            Some((12, 0)),
+            None,
+            &[],
+            &[],
+            &[],
+            &[],
+            |_| None,
+        );
         assert!(fallback.nvrtc_path.is_none());
         assert!(!fallback.needs_env_override);
+        assert!(!fallback.should_fallback_to_vulkan());
         assert!(fallback
             .to_variant_runtime_status()
             .message

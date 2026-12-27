@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
@@ -8,7 +8,9 @@ import {
   Heart,
   Lock,
   RefreshCw,
+  Search,
   Settings,
+  X,
 } from "lucide-react";
 import { LLM_FLAG_BACKENDS } from "../../lib/advisor/memory";
 import { type Options } from "../../lib/advisor/browser";
@@ -44,6 +46,7 @@ interface DiscoverModelDetailProps {
     expectedSize: number,
     propagate?: boolean,
   ) => Promise<void>;
+  onDownloadHfRepoBundle?: (repoId: string) => Promise<void>;
   onCancelDownload: (id: string) => void;
   onGoToSettings?: () => void;
 }
@@ -62,9 +65,14 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
   onSelectRepo,
   onOpenInstalled,
   onDownloadHfFile,
+  onDownloadHfRepoBundle,
   onCancelDownload,
   onGoToSettings,
 }) => {
+  const [fileFilter, setFileFilter] = useState("");
+  useEffect(() => {
+    setFileFilter("");
+  }, [repoId]);
   if (loading) {
     return (
       <div className="max-w-3xl flex items-center gap-2.5 text-xs text-[#8b95aa] py-12">
@@ -126,20 +134,30 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
   const accessBlocked = Boolean(detail.accessBlocked);
   const hfArch = accessBlocked ? null : describeModelArchitecture(detail.ggufMeta);
   const modelFiles = detail.files.filter(
-    (f) => !f.fileRole || f.fileRole === "model",
+    (f) => !f.fileRole || f.fileRole === "model" || f.fileRole === "bundle",
   );
   const auxFiles = detail.files.filter(
     (f) => f.fileRole === "mmproj" || f.fileRole === "auxiliary",
   );
   const isLlmRepo = LLM_FLAG_BACKENDS.has(detail.inferredBackend);
+  const showFileFilter = !isLlmRepo && modelFiles.length > 12;
+  const visibleModelFiles = showFileFilter && fileFilter.trim()
+    ? modelFiles.filter((f) =>
+        f.rfilename.toLowerCase().includes(fileFilter.trim().toLowerCase()),
+      )
+    : modelFiles;
 
   const renderStandardFile = (
     f: (typeof detail.files)[number],
     isAux: boolean,
   ) => {
+    const isBundle = f.fileRole === "bundle";
     const dlKey = `model:${detail.id}/${f.rfilename}`;
     const dl = downloads[dlKey] ?? null;
-    const leafName = f.rfilename.split("/").pop()?.toLowerCase();
+    const repoLeaf = detail.id.split("/").pop()?.toLowerCase();
+    const leafName = isBundle
+      ? repoLeaf
+      : f.rfilename.split("/").pop()?.toLowerCase();
     const strippedArchiveLeaf = leafName?.replace(
       /\.(tar\.bz2|tbz2|tar\.gz|tgz)$/,
       "",
@@ -154,8 +172,9 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
     const fit =
       isAux || accessBlocked ? null : getFitAssessment(f.size, system);
     const auxLower = f.rfilename.toLowerCase();
-    const auxRoleLabel =
-      f.fileRole === "mmproj"
+    const auxRoleLabel = isBundle
+      ? "Complete Safetensors Folder · audio.cpp"
+      : f.fileRole === "mmproj"
         ? f.size > 0
           ? `Vision Projector · +${formatBytes(f.size)} VRAM`
           : "Vision Projector"
@@ -169,23 +188,35 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
             ? "Draft / MTP Head (not standalone)"
             : "LoRA / Adapter (not standalone)";
 
+    const displayTitle = isBundle
+      ? `${detail.id.split("/").pop() ?? detail.id} (Model Folder)`
+      : f.rfilename;
+
     return (
       <HfFileCard
         key={f.rfilename}
-        title={f.rfilename}
-        fullName={f.rfilename}
+        title={displayTitle}
+        fullName={isBundle ? detail.id : f.rfilename}
         sizeBytes={f.size}
         quantization={f.quantization}
         highlightBadge={
-          !isAux && !accessBlocked && f.recommended ? "Popular quant" : null
+          isBundle
+            ? "Safetensors bundle"
+            : !isAux && !accessBlocked && f.recommended
+              ? "Popular quant"
+              : null
         }
-        secondaryBadge={isAux ? auxRoleLabel : null}
+        secondaryBadge={isAux || isBundle ? auxRoleLabel : null}
         fit={fit ? { ...fit, estimated: true } : null}
         downloadBlocked={accessBlocked}
         activeDownload={dl}
         installedModel={existingLocal}
         onOpenInstalled={onOpenInstalled}
-        onDownload={() => onDownloadHfFile(detail.id, f.rfilename, f.size)}
+        onDownload={() =>
+          isBundle && onDownloadHfRepoBundle
+            ? onDownloadHfRepoBundle(detail.id)
+            : onDownloadHfFile(detail.id, f.rfilename, f.size)
+        }
         onCancel={onCancelDownload}
       />
     );
@@ -214,8 +245,15 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
           <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] font-mono text-[#cfd8e8]">
             {detail.inferredBackend}
           </span>
-          <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d] capitalize">
-            {detail.inferredTask === "vision" ? "chat" : detail.inferredTask}
+          <span className="px-2 py-0.5 rounded bg-[#171e2b] border border-[#232c3d]">
+            {detail.inferredTask === "vision"
+              ? "Chat"
+              : detail.inferredTask === "tts"
+                ? "TTS"
+                : detail.inferredTask === "stt"
+                  ? "STT"
+                  : detail.inferredTask.charAt(0).toUpperCase() +
+                    detail.inferredTask.slice(1)}
           </span>
           {detail.inferredTask === "vision" && (
             <span className="px-2 py-0.5 rounded bg-sky-500/12 border border-sky-500/25 text-sky-300 text-[11px]">
@@ -383,6 +421,23 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
                   Open ggerganov/whisper.cpp →
                 </button>
               </div>
+            ) : detail.inferredTask === "tts" ||
+              detail.inferredBackend === "audio.cpp" ? (
+              <div className="text-[#9aa4b8]">
+                This repo distributes PyTorch (
+                <code className="font-mono">.pt</code> /{" "}
+                <code className="font-mono">.pth</code>) or non-standalone
+                weights that <code className="font-mono">audio.cpp</code> cannot
+                load directly. Browse pre-converted GGUF builds in the official{" "}
+                <code className="font-mono">audio.cpp</code> catalog instead:{" "}
+                <button
+                  type="button"
+                  onClick={() => onSelectRepo("audio-cpp/audio.cpp-gguf")}
+                  className="text-[#f5b038] hover:underline font-medium cursor-pointer"
+                >
+                  Open audio-cpp/audio.cpp-gguf →
+                </button>
+              </div>
             ) : [
                 "safetensors",
                 "transformers",
@@ -398,7 +453,8 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
                 </span>{" "}
                 weights. Switch the format filter to{" "}
                 <strong className="text-[#e6ecf5]">GGUF</strong>
-                {detail.inferredTask === "audio"
+                {detail.inferredTask === "stt" ||
+                detail.inferredTask === "audio"
                   ? " or Whisper GGML / ONNX"
                   : ""}{" "}
                 to browse runnable conversions.
@@ -421,8 +477,37 @@ export const DiscoverModelDetail: React.FC<DiscoverModelDetailProps> = ({
                 cancel={onCancelDownload}
               />
             ) : (
-              <div className="space-y-2">
-                {modelFiles.map((f) => renderStandardFile(f, false))}
+              <div className="space-y-2.5">
+                {showFileFilter && (
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-[#687389] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      value={fileFilter}
+                      onChange={(e) => setFileFilter(e.target.value)}
+                      placeholder="Filter files (e.g. qwen3-tts, customvoice, kokoro, q8_0)…"
+                      className="w-full pl-8 pr-8 py-2 rounded-lg bg-[#131822] border border-[#222c3e] text-xs text-[#e6ecf5] placeholder-[#657086] focus:outline-none focus:border-[#384c70]"
+                    />
+                    {fileFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setFileFilter("")}
+                        aria-label="Clear file filter"
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#687389] hover:text-[#e6ecf5] cursor-pointer"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                )}
+                {visibleModelFiles.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-[#232c3d] bg-[#111620] p-4 text-xs text-[#8b95aa]">
+                    No files match &ldquo;{fileFilter}&rdquo;.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {visibleModelFiles.map((f) => renderStandardFile(f, false))}
+                  </div>
+                )}
               </div>
             )}
 

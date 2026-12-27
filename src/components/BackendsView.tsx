@@ -54,7 +54,7 @@ interface BackendsViewProps {
 }
 
 type BackendFilter = "all" | "installed" | "available" | "updates" | "custom";
-type CategoryFilter = "all" | "router" | "llm" | "audio" | "image";
+type CategoryFilter = "all" | "router" | "llm" | "tts" | "stt" | "image";
 type SortMode = "recommended" | "name" | "variants";
 
 const CATEGORY_META: Record<
@@ -72,15 +72,26 @@ const CATEGORY_META: Record<
     subtitle: "Chat, completion, embedding, vision, and reranking engines.",
     order: 1,
   },
+  tts: {
+    title: "TEXT-TO-SPEECH & AUDIO",
+    subtitle:
+      "Neural voice synthesis, voice cloning, and unified local audio runtimes.",
+    order: 2,
+  },
+  stt: {
+    title: "SPEECH-TO-TEXT",
+    subtitle: "High-speed local speech recognition and transcription engines.",
+    order: 3,
+  },
   audio: {
     title: "AUDIO & SPEECH",
-    subtitle: "Speech-to-text recognition and neural voice synthesis engines.",
-    order: 2,
+    subtitle: "General audio and speech runtimes.",
+    order: 4,
   },
   image: {
     title: "IMAGE GENERATION",
     subtitle: "Native local diffusion and image synthesis runtimes.",
-    order: 3,
+    order: 5,
   },
 };
 
@@ -406,14 +417,16 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
       ? [
           { id: "all", label: "All" },
           { id: "llm", label: "LLMs & Text" },
-          { id: "audio", label: "Audio & Speech" },
+          { id: "tts", label: "TTS & Audio" },
+          { id: "stt", label: "Speech-to-Text" },
           { id: "image", label: "Image Gen" },
         ]
       : [
           { id: "all", label: "All" },
           { id: "router", label: "Router" },
           { id: "llm", label: "LLMs & Text" },
-          { id: "audio", label: "Audio & Speech" },
+          { id: "tts", label: "TTS & Audio" },
+          { id: "stt", label: "Speech-to-Text" },
           { id: "image", label: "Image Gen" },
         ];
 
@@ -1283,7 +1296,8 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                   }
                   options={[
                     { value: "llm", label: "LLMs & Text" },
-                    { value: "audio", label: "Audio & Speech" },
+                    { value: "tts", label: "TTS & Audio" },
+                    { value: "stt", label: "Speech-to-Text" },
                     { value: "image", label: "Image Gen" },
                   ]}
                 />

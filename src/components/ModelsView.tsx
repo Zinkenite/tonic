@@ -21,6 +21,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { Select } from "./Select";
 import { DiscoverModelDetail } from "./models/DiscoverModelDetail";
 import {
+  buildAudioCppOptionsFromForm,
   buildFormFromModel,
   buildRustingStrataOptionsFromForm,
   computeGpuLayersAndFit,
@@ -64,6 +65,7 @@ interface ModelsViewProps {
     expectedSize: number,
     propagate?: boolean,
   ) => Promise<void>;
+  onDownloadHfRepoBundle?: (repoId: string) => Promise<void>;
   onCancelDownload: (id: string) => void;
   onOpenFolder: (path: string) => void;
   onGoToBackends: () => void;
@@ -73,8 +75,8 @@ interface ModelsViewProps {
 }
 
 type ViewMode = "library" | "discover";
-type TaskFilter = "all" | "chat" | "vision" | "audio" | "image" | "embed";
-type HfFormatFilter = "gguf" | "whisper" | "onnx" | "all";
+type TaskFilter = "all" | "chat" | "vision" | "tts" | "stt" | "audio" | "image" | "embed";
+type HfFormatFilter = "gguf" | "audiocpp" | "whisper" | "onnx" | "all";
 type LocalSort = "name" | "size-desc" | "size-asc";
 type HfSort = "downloads" | "likes" | "lastModified";
 
@@ -98,6 +100,15 @@ const EMPTY_FORM: LocalModelFormState = {
   formStrataMtpDrafts: "",
   formStrataPleRows: "",
   formStrataArena: false,
+  formAudioFamily: "",
+  formAudioTask: "",
+  formAudioComputeBackend: "",
+  formAudioVoiceId: "",
+  formAudioInstruct: "",
+  formAudioLanguage: "",
+  formAudioVoiceRef: "",
+  formAudioReferenceText: "",
+  formAudioThreads: "",
 };
 
 export const ModelsView: React.FC<ModelsViewProps> = ({
@@ -115,6 +126,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   onLoadModel,
   onUnloadModel,
   onDownloadHfFile,
+  onDownloadHfRepoBundle,
   onCancelDownload,
   onOpenFolder,
   onGoToBackends,
@@ -126,6 +138,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
   const [mode, setMode] = useState<ViewMode>("library");
   const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
+  const [hfTaskFilter, setHfTaskFilter] = useState<TaskFilter>("all");
   const [backendFilter, setBackendFilter] = useState<string>("all");
   const [hfFormat, setHfFormat] = useState<HfFormatFilter>("gguf");
   const [localQuery, setLocalQuery] = useState("");
@@ -259,7 +272,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   // Reset pagination when Discover search parameters change
   useEffect(() => {
     setHfLimit(24);
-  }, [hfQuery, hfFormat, hfSort, taskFilter]);
+  }, [hfQuery, hfFormat, hfSort, hfTaskFilter]);
 
   // Live Hugging Face search (runs only in Discover mode)
   useEffect(() => {
@@ -274,7 +287,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           hfFormat,
           hfSort,
           hfLimit,
-          taskFilter,
+          hfTaskFilter,
         );
         if (!cancelled) setHfResults(res);
       } catch (err) {
@@ -287,7 +300,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [mode, hfQuery, hfFormat, hfSort, hfLimit, taskFilter, hfSearchRetryTick]);
+  }, [mode, hfQuery, hfFormat, hfSort, hfLimit, hfTaskFilter, hfSearchRetryTick]);
 
   // Fetch selected HF repo detail (with cache + explicit error state + retry)
   const hfDetailCacheRef = useRef(hfDetailCache);
@@ -335,7 +348,9 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           taskFilter !== "all" &&
           !(taskFilter === "chat"
             ? m.task === "chat" || m.task === "vision"
-            : m.task === taskFilter)
+            : taskFilter === "audio"
+              ? m.task === "audio" || m.task === "tts" || m.task === "stt"
+              : m.task === taskFilter)
         ) {
           return false;
         }
@@ -413,16 +428,20 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   const filteredHf = useMemo(() => {
     return hfResults.filter((m) => {
       if (
-        taskFilter !== "all" &&
-        !(taskFilter === "chat"
+        hfTaskFilter !== "all" &&
+        !(hfTaskFilter === "chat"
           ? m.inferredTask === "chat" || m.inferredTask === "vision"
-          : m.inferredTask === taskFilter)
+          : hfTaskFilter === "audio"
+            ? m.inferredTask === "audio" ||
+              m.inferredTask === "tts" ||
+              m.inferredTask === "stt"
+            : m.inferredTask === hfTaskFilter)
       ) {
         return false;
       }
       return true;
     });
-  }, [hfResults, taskFilter]);
+  }, [hfResults, hfTaskFilter]);
 
   const backendCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -543,6 +562,17 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           : form.formMmproj === "__disabled__"
             ? ""
             : form.formMmproj;
+      const audiocppOpts = buildAudioCppOptionsFromForm(form);
+      const nextTask =
+        form.formBackend === "audio.cpp" && audiocppOpts?.audioTask
+          ? audiocppOpts.audioTask === "asr"
+            ? "stt"
+            : audiocppOpts.audioTask === "tts" ||
+                audiocppOpts.audioTask === "clone" ||
+                audiocppOpts.audioTask === "design"
+              ? "tts"
+              : "audio"
+          : selectedLocal.task;
       await onSaveOverride({
         id: selectedLocal.id,
         favorite: selectedLocal.favorite,
@@ -557,13 +587,14 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           supportsLlmFlags && form.formKvCache ? form.formKvCache : null,
         mmprojPath: mmprojOverride,
         rustingstrata: buildRustingStrataOptionsFromForm(form),
+        audiocpp: audiocppOpts,
         extraArgs: form.formExtraArgs,
         ttlSecs:
           form.formTtl.trim() !== ""
             ? Math.max(0, Math.floor(Number(form.formTtl)))
             : null,
         customCmd: form.formCustomCmd.trim() ? form.formCustomCmd.trim() : null,
-        task: selectedLocal.task,
+        task: nextTask,
         concurrency:
           form.formConcurrency === "auto" ? null : form.formConcurrency,
         preloadOnStart: form.formPreloadOnStart,
@@ -587,6 +618,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       kvCachePreset: m.kvCachePreset,
       mmprojPath: m.mmprojPath,
       rustingstrata: m.rustingstrata ?? null,
+      audiocpp: m.audiocpp ?? null,
       extraArgs: m.extraArgs,
       ttlSecs: m.ttlSecs,
       customCmd: m.customCmd,
@@ -627,7 +659,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     localQuery.trim() !== "";
 
   const hasActiveDiscoverFilters =
-    hfFormat !== "gguf" || taskFilter !== "all" || hfQuery.trim() !== "";
+    hfFormat !== "gguf" || hfTaskFilter !== "all" || hfQuery.trim() !== "";
 
   const clearLocalFilters = () => {
     setTaskFilter("all");
@@ -637,7 +669,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
 
   const clearDiscoverFilters = () => {
     setHfFormat("gguf");
-    setTaskFilter("all");
+    setHfTaskFilter("all");
     setHfQuery("");
   };
 
@@ -861,7 +893,9 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
               placeholder={
                 mode === "library"
                   ? "Filter local models…"
-                  : "Search Hugging Face (qwen, llama, whisper)…"
+                  : hfFormat === "audiocpp"
+                    ? "Search audio.cpp models…"
+                    : "Search Hugging Face (qwen, llama, whisper)…"
               }
               className="w-full pl-8 pr-14 py-2 rounded-lg bg-[#131822] border border-[#222c3e] text-xs text-[#e6ecf5] placeholder-[#657086] focus:outline-none focus:border-[#384c70]"
             />
@@ -897,7 +931,9 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     { value: "all", label: "All tasks" },
                     { value: "chat", label: "Chat" },
                     { value: "vision", label: "Vision" },
-                    { value: "audio", label: "Audio" },
+                    { value: "tts", label: "TTS" },
+                    { value: "stt", label: "STT" },
+                    { value: "audio", label: "Audio (All)" },
                     { value: "image", label: "Image" },
                     { value: "embed", label: "Embed" },
                   ]}
@@ -949,6 +985,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                 {(
                   [
                     { id: "gguf", label: "GGUF" },
+                    { id: "audiocpp", label: "audio.cpp" },
                     { id: "whisper", label: "Whisper" },
                     { id: "onnx", label: "ONNX" },
                     { id: "all", label: "All" },
@@ -959,7 +996,18 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                     <button
                       key={fmt.id}
                       type="button"
-                      onClick={() => setHfFormat(fmt.id)}
+                      onClick={() => {
+                        setHfFormat(fmt.id);
+                        if (
+                          fmt.id === "audiocpp" &&
+                          hfTaskFilter !== "all" &&
+                          hfTaskFilter !== "tts" &&
+                          hfTaskFilter !== "stt" &&
+                          hfTaskFilter !== "audio"
+                        ) {
+                          setHfTaskFilter("all");
+                        }
+                      }}
                       className={`flex-1 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
                         active
                           ? "bg-[#1d273b] text-[#f3f6fb] border border-[#384c70]"
@@ -978,13 +1026,15 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   size="sm"
                   aria-label="Filter Hub by task"
                   className="flex-1 min-w-0"
-                  value={taskFilter}
-                  onChange={(val) => setTaskFilter(val as TaskFilter)}
+                  value={hfTaskFilter}
+                  onChange={(val) => setHfTaskFilter(val as TaskFilter)}
                   options={[
                     { value: "all", label: "All tasks" },
                     { value: "chat", label: "Chat" },
                     { value: "vision", label: "Vision" },
-                    { value: "audio", label: "Audio" },
+                    { value: "tts", label: "TTS" },
+                    { value: "stt", label: "STT" },
+                    { value: "audio", label: "Audio (All)" },
                     { value: "image", label: "Image" },
                     { value: "embed", label: "Embed" },
                   ]}
@@ -1240,6 +1290,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
               }}
               onOpenInstalled={handleOpenInstalledFromDiscover}
               onDownloadHfFile={onDownloadHfFile}
+              onDownloadHfRepoBundle={onDownloadHfRepoBundle}
               onCancelDownload={onCancelDownload}
               onGoToSettings={onGoToSettings}
             />
@@ -1269,7 +1320,8 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           deleteTarget ? (
             <>
               Move this{" "}
-              {deleteTarget.format.startsWith("ONNX")
+              {deleteTarget.format.startsWith("ONNX") ||
+              deleteTarget.format.startsWith("Safetensors")
                 ? "model folder and all of its contents"
                 : /-00001-of-\d{5}\.gguf$/i.test(deleteTarget.filePath)
                   ? "split model and all its parts"

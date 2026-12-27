@@ -125,6 +125,8 @@ export function getEffectiveGroup(
       model.task === "chat" || model.task === "vision"
         ? "chat"
         : model.task === "embed" ||
+            model.task === "tts" ||
+            model.task === "stt" ||
             model.task === "audio" ||
             model.task === "image"
           ? model.task

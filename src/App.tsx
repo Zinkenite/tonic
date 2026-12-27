@@ -505,6 +505,14 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleDownloadHfRepoBundle = async (repoId: string) => {
+    try {
+      await api.downloadHfRepoBundle(repoId);
+    } catch (err) {
+      if (String(err) !== "Download cancelled") notify("error", String(err));
+    }
+  };
+
   const handleCancelDownload = async (id: string) => {
     await api.cancelDownload(id);
   };
@@ -701,6 +709,7 @@ export const App: React.FC = () => {
             onLoadModel={handleLoadModel}
             onUnloadModel={handleUnloadModel}
             onDownloadHfFile={handleDownloadHfFile}
+            onDownloadHfRepoBundle={handleDownloadHfRepoBundle}
             onCancelDownload={handleCancelDownload}
             onOpenFolder={(p) => api.openInExplorer(p)}
             onGoToBackends={() => setActiveTab("backends")}

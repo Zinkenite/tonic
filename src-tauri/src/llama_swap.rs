@@ -326,6 +326,14 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                 Some("/".to_string()),
                 Vec::new(),
             ),
+            "audio.cpp" => {
+                let Some(cmd) =
+                    build_audiocpp_server_cmd(&bin_path, resolved_variant.as_deref(), &m)
+                else {
+                    continue;
+                };
+                (cmd, None, Some("/health".to_string()), Vec::new())
+            }
             "sherpa-onnx" => {
                 let mut sherpa_args =
                     build_sherpa_onnx_model_args(Path::new(&m.file_path), &m.extra_args);
@@ -582,6 +590,121 @@ fn build_whisper_server_cmd(bin_path: &str, model_path: &str, extra_args: &str) 
     parts.join(" ")
 }
 
+fn quote_cli_arg(value: &str) -> String {
+    let escaped = value.replace('"', "\\\"");
+    format!("\"{}\"", escaped)
+}
+
+fn default_audiocpp_compute_backend(resolved_variant: Option<&str>) -> &'static str {
+    let lower = resolved_variant.unwrap_or("").to_ascii_lowercase();
+    if lower.starts_with("cuda") {
+        "cuda"
+    } else if lower.starts_with("vulkan") {
+        "vulkan"
+    } else if lower.starts_with("rocm") || lower.starts_with("hip") {
+        "hip"
+    } else {
+        "cpu"
+    }
+}
+
+fn build_audiocpp_server_cmd(
+    bin_path: &str,
+    resolved_variant: Option<&str>,
+    m: &crate::models::LocalModel,
+) -> Option<String> {
+    let opts = m.audiocpp.as_ref();
+    let family = opts
+        .and_then(|o| o.family.as_deref())
+        .or(m.detected_audio_family.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let audio_task = opts
+        .and_then(|o| o.audio_task.as_deref())
+        .or(m.detected_audio_task.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(match m.task.as_str() {
+            "stt" => "asr",
+            _ => "tts",
+        });
+
+    let mut parts = vec![format!("\"{}\"", bin_path)];
+    if !extra_args_has_flag(&m.extra_args, &["--host"]) {
+        parts.push("--host 127.0.0.1".to_string());
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--port"]) {
+        parts.push("--port ${PORT}".to_string());
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--backend"]) {
+        match opts.and_then(|o| o.compute_backend.as_deref()) {
+            Some("cpu-optimized") => {
+                parts.push("--backend cpu".to_string());
+                if !extra_args_has_flag(&m.extra_args, &["--backend-impl"]) {
+                    parts.push("--backend-impl optimized_v1".to_string());
+                }
+            }
+            Some(explicit) => {
+                parts.push(format!("--backend {explicit}"));
+            }
+            None => {
+                parts.push(format!(
+                    "--backend {}",
+                    default_audiocpp_compute_backend(resolved_variant)
+                ));
+            }
+        }
+    }
+    parts.push(format!("--model \"{}\"", m.file_path));
+    if !extra_args_has_flag(&m.extra_args, &["--family"]) {
+        parts.push(format!("--family {}", quote_cli_arg(family)));
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--model-id"]) {
+        parts.push(format!("--model-id {}", quote_cli_arg(&m.id)));
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--task"]) {
+        parts.push(format!("--task {}", quote_cli_arg(audio_task)));
+    }
+    if let Some(voice_id) = opts.and_then(|o| o.voice_id.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--voice-id", "--speaker"]) {
+            parts.push(format!("--voice-id {}", quote_cli_arg(voice_id)));
+        }
+    }
+    if let Some(instruct) = opts.and_then(|o| o.instruct.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--instruct"]) {
+            parts.push(format!("--instruct {}", quote_cli_arg(instruct)));
+        }
+    }
+    if let Some(lang) = opts.and_then(|o| o.language.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--language"]) {
+            parts.push(format!("--language {}", quote_cli_arg(lang)));
+        }
+    }
+    if let Some(voice_ref) = opts.and_then(|o| o.voice_ref.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--voice-ref"]) {
+            parts.push(format!("--voice-ref \"{}\"", voice_ref));
+        }
+    }
+    if let Some(reference_text) = opts.and_then(|o| o.reference_text.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--reference-text"]) {
+            parts.push(format!(
+                "--reference-text {}",
+                quote_cli_arg(reference_text)
+            ));
+        }
+    }
+    if let Some(threads) = opts.and_then(|o| o.threads) {
+        if !extra_args_has_flag(&m.extra_args, &["--threads"]) {
+            parts.push(format!("--threads {threads}"));
+        }
+    }
+    if !m.extra_args.trim().is_empty() {
+        parts.push(m.extra_args.trim().to_string());
+    }
+    Some(parts.join(" "))
+}
+
 /// Partition routable models into llama-swap `groups` based on the global concurrency
 /// policy and per-model overrides (`auto` | `coexist` | `exclusive`).
 /// Each model belongs to at most one group; ungrouped models fall into llama-swap's
@@ -605,6 +728,8 @@ fn build_groups_map(
                     let bucket = match task.as_str() {
                         "chat" | "vision" => "chat",
                         "embed" => "embed",
+                        "tts" => "tts",
+                        "stt" => "stt",
                         "audio" => "audio",
                         "image" => "image",
                         _ => "other",
@@ -2465,6 +2590,10 @@ mod tests {
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
             rustingstrata: None,
+            audiocpp: None,
+            detected_audio_family: None,
+            detected_audio_task: None,
+            detected_audio_variant: None,
             detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
             detected_mmproj_size_bytes: 4,
             available_mmproj_files: Vec::new(),
@@ -2548,6 +2677,10 @@ mod tests {
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
             rustingstrata: None,
+            audiocpp: None,
+            detected_audio_family: None,
+            detected_audio_task: None,
+            detected_audio_variant: None,
             detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
             detected_mmproj_size_bytes: 4,
             available_mmproj_files: Vec::new(),
@@ -2625,6 +2758,99 @@ mod tests {
         assert!(!custom_cmd.contains(&tmp.to_string_lossy().to_string()));
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn builds_audiocpp_server_cmd_with_spaces_defaults_and_overrides() {
+        let base_model = crate::models::LocalModel {
+            id: "Qwen3-TTS-12Hz-1.7B-CustomVoice".into(),
+            name: "Qwen3-TTS-12Hz-1.7B-CustomVoice".into(),
+            file_path: "C:\\My Models\\Qwen3-TTS-12Hz-1.7B-CustomVoice".into(),
+            size_bytes: 4_500_000_000,
+            backend_id: "audio.cpp".into(),
+            task: "tts".into(),
+            quantization: Some("Safetensors".into()),
+            format: "Safetensors (audio.cpp)".into(),
+            source_dir: "C:\\My Models".into(),
+            favorite: false,
+            variant_id: None,
+            parallel_slots: None,
+            ctx_size: None,
+            gpu_layers: None,
+            gpu_fit_mode: "auto".into(),
+            kv_cache_preset: None,
+            mmproj_path: None,
+            rustingstrata: None,
+            audiocpp: Some(crate::state::AudioCppOptions {
+                family: None,
+                audio_task: None,
+                compute_backend: None,
+                voice_id: Some("Vivian".into()),
+                instruct: Some("Speak warmly and clearly".into()),
+                language: Some("English".into()),
+                voice_ref: None,
+                reference_text: None,
+                threads: Some(6),
+            }),
+            detected_audio_family: Some("qwen3_tts".into()),
+            detected_audio_task: Some("tts".into()),
+            detected_audio_variant: Some("custom_voice".into()),
+            detected_mmproj_path: None,
+            detected_mmproj_size_bytes: 0,
+            available_mmproj_files: Vec::new(),
+            gguf_meta: None,
+            extra_args: String::new(),
+            ttl_secs: None,
+            custom_cmd: None,
+            concurrency: "auto".into(),
+            preload_on_start: false,
+            has_installed_backend: true,
+            routable: true,
+            backend_note: None,
+        };
+
+        let bin = "C:\\Program Files\\Tonic\\backends\\audio.cpp\\cuda-12\\audiocpp_server.exe";
+        let cmd = build_audiocpp_server_cmd(bin, Some("cuda-12"), &base_model)
+            .expect("should build audio.cpp command");
+        assert!(cmd.starts_with(&format!("\"{bin}\"")));
+        assert!(cmd.contains("--host 127.0.0.1"));
+        assert!(cmd.contains("--port ${PORT}"));
+        assert!(cmd.contains("--backend cuda"));
+        assert!(cmd.contains("--model \"C:\\My Models\\Qwen3-TTS-12Hz-1.7B-CustomVoice\""));
+        assert!(cmd.contains("--family \"qwen3_tts\""));
+        assert!(cmd.contains("--model-id \"Qwen3-TTS-12Hz-1.7B-CustomVoice\""));
+        assert!(cmd.contains("--task \"tts\""));
+        assert!(cmd.contains("--voice-id \"Vivian\""));
+        assert!(cmd.contains("--instruct \"Speak warmly and clearly\""));
+        assert!(cmd.contains("--language \"English\""));
+        assert!(cmd.contains("--threads 6"));
+
+        let mut cpu_opt = base_model.clone();
+        cpu_opt.audiocpp.as_mut().unwrap().compute_backend = Some("cpu-optimized".into());
+        let cpu_cmd = build_audiocpp_server_cmd(bin, Some("cpu"), &cpu_opt).unwrap();
+        assert!(cpu_cmd.contains("--backend cpu"));
+        assert!(cpu_cmd.contains("--backend-impl optimized_v1"));
+
+        let mut missing_family = base_model.clone();
+        missing_family.detected_audio_family = None;
+        assert!(build_audiocpp_server_cmd(bin, Some("cuda-12"), &missing_family).is_none());
+    }
+
+    #[test]
+    fn by_task_splits_tts_and_stt_into_separate_groups() {
+        let models = vec![
+            ("qwen-chat".into(), "chat".into(), "auto".into()),
+            ("whisper-turbo".into(), "stt".into(), "auto".into()),
+            ("qwen3-tts".into(), "tts".into(), "auto".into()),
+            ("bge-embed".into(), "embed".into(), "auto".into()),
+        ];
+        let groups = build_groups_map("byTask", &models);
+        assert_eq!(groups.get("chat").unwrap().members, vec!["qwen-chat"]);
+        assert_eq!(groups.get("stt").unwrap().members, vec!["whisper-turbo"]);
+        assert_eq!(groups.get("tts").unwrap().members, vec!["qwen3-tts"]);
+        assert!(groups.get("tts").unwrap().swap);
+        assert!(groups.get("stt").unwrap().swap);
+        assert!(!groups.get("embed").unwrap().swap);
     }
 
     #[test]

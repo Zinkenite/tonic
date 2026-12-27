@@ -4,6 +4,7 @@ export type GpuFitMode = "auto" | "off";
 export type KvCachePreset = "q8_0" | "q4_0" | "q2";
 export type RustingStrataGpuBackend = "cuda" | "vulkan" | "hip";
 export type RustingStrataPleRows = "auto" | "ram" | "disk";
+export type AudioCppComputeBackend = "cuda" | "vulkan" | "cpu" | "cpu-optimized" | "hip";
 
 export interface RustingStrataOptions {
   gpuBackend?: RustingStrataGpuBackend | null;
@@ -12,6 +13,70 @@ export interface RustingStrataOptions {
   mtpDrafts?: number | null;
   pleRows?: RustingStrataPleRows | null;
   arena?: boolean | null;
+}
+
+export interface AudioCppOptions {
+  family?: string | null;
+  audioTask?: string | null;
+  computeBackend?: AudioCppComputeBackend | null;
+  voiceId?: string | null;
+  instruct?: string | null;
+  language?: string | null;
+  voiceRef?: string | null;
+  referenceText?: string | null;
+  threads?: number | null;
+}
+
+export interface AudioSpeechTestRequest {
+  requestId: string;
+  modelId: string;
+  input: string;
+  voice?: string | null;
+  instruct?: string | null;
+  language?: string | null;
+  voiceRef?: string | null;
+  referenceText?: string | null;
+}
+
+export interface AudioSpeechTestResult {
+  modelId: string;
+  audioBase64: string;
+  mimeType: string;
+  sizeBytes: number;
+  latencyMs: number;
+}
+
+export interface AudioTranscriptionTestRequest {
+  requestId: string;
+  modelId: string;
+  filePath: string;
+  language?: string | null;
+}
+
+export interface AudioTranscriptionTestResult {
+  modelId: string;
+  text: string;
+  latencyMs: number;
+}
+
+export interface AudioModelLiveInfo {
+  loaded: boolean;
+  voices: string[];
+  requestOptions: string[];
+  requiredOptions: string[];
+  languages: string[];
+  supportsVoiceId: boolean;
+  supportsLanguage: boolean;
+  supportsInstruct: boolean;
+  supportsVoiceRef: boolean;
+}
+
+export interface AudioCppSpecMeta {
+  tasks: string[];
+  capabilities: string[];
+  requestOptions: string[];
+  requiredOptions: string[];
+  languages: string[];
 }
 
 export interface BackendCliCaps {
@@ -48,6 +113,9 @@ export interface GgufMemoryMeta {
   totalParams?: number | null;
   activeParamsPerToken?: number | null;
   routedExpertFraction?: number | null;
+  audiocppFamily?: string | null;
+  audiocppCategory?: string | null;
+  audiocppSpec?: AudioCppSpecMeta | null;
 }
 
 export interface AppSettings {
@@ -110,7 +178,7 @@ export interface BackendCardView {
   autoVariant: string | null;
   id: string;
   name: string;
-  category: "router" | "llm" | "audio" | "image" | string;
+  category: "router" | "llm" | "tts" | "stt" | "audio" | "image" | string;
   subtitle: string;
   repo: string;
   license: string;
@@ -156,6 +224,10 @@ export interface LocalModel {
   kvCachePreset: KvCachePreset | null;
   mmprojPath: string | null;
   rustingstrata?: RustingStrataOptions | null;
+  audiocpp?: AudioCppOptions | null;
+  detectedAudioFamily?: string | null;
+  detectedAudioTask?: string | null;
+  detectedAudioVariant?: string | null;
   detectedMmprojPath: string | null;
   detectedMmprojSizeBytes: number;
   availableMmprojFiles: MmprojCandidate[];
@@ -182,6 +254,7 @@ export interface ModelOverride {
   kvCachePreset?: KvCachePreset | null;
   mmprojPath?: string | null;
   rustingstrata?: RustingStrataOptions | null;
+  audiocpp?: AudioCppOptions | null;
   extraArgs: string;
   ttlSecs: number | null;
   customCmd: string | null;
@@ -203,7 +276,7 @@ export interface HfModelSummary {
   gated?: boolean;
 }
 
-export type HfFileRole = "model" | "mmproj" | "auxiliary";
+export type HfFileRole = "model" | "mmproj" | "auxiliary" | "bundle";
 
 export interface HfFileEntry {
   rfilename: string;

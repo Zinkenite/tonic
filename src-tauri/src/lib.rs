@@ -1,6 +1,7 @@
 mod adapters;
 mod advisor;
 mod archives;
+mod audio;
 mod backends;
 mod capabilities;
 mod chat;
@@ -17,6 +18,10 @@ mod updater;
 
 pub use llama_swap::run_start_router_detached;
 
+use crate::audio::{
+    AudioModelLiveInfo, AudioSpeechTestRequest, AudioSpeechTestResult,
+    AudioTranscriptionTestRequest, AudioTranscriptionTestResult,
+};
 use crate::backends::BackendsPayload;
 use crate::capabilities::ModelCapabilities;
 use crate::chat::{ChatConversation, ChatConversationSummary, ChatStreamRequest};
@@ -287,6 +292,62 @@ async fn download_hf_file(
                 err,
             )
         })
+}
+
+#[tauri::command]
+async fn download_hf_repo_bundle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<String, String> {
+    models::download_hf_repo_bundle(&app, &state, &repo_id)
+        .await
+        .inspect_err(|err| {
+            report_download_error(
+                &app,
+                format!("model:{repo_id}/__hf_bundle__"),
+                "model",
+                &repo_id,
+                err,
+            )
+        })
+}
+
+#[tauri::command]
+async fn test_audio_speech(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: AudioSpeechTestRequest,
+) -> Result<AudioSpeechTestResult, String> {
+    audio::test_audio_speech(&app, &state, request).await
+}
+
+#[tauri::command]
+async fn test_audio_transcription(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: AudioTranscriptionTestRequest,
+) -> Result<AudioTranscriptionTestResult, String> {
+    audio::test_audio_transcription(&app, &state, request).await
+}
+
+#[tauri::command]
+fn cancel_audio_test(state: State<'_, AppState>, request_id: String) -> Result<(), String> {
+    audio::cancel_audio_test(&state, &request_id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn get_audio_model_info(
+    state: State<'_, AppState>,
+    model_id: String,
+) -> Result<AudioModelLiveInfo, String> {
+    Ok(audio::get_audio_model_info(&state, &model_id).await)
+}
+
+#[tauri::command]
+fn save_audio_bytes(path: String, audio_base64: String) -> Result<(), String> {
+    audio::save_audio_bytes(&path, &audio_base64)
 }
 
 fn report_download_error(app: &AppHandle, id: String, kind: &str, label: &str, err: &str) {
@@ -616,7 +677,13 @@ pub fn run() {
             search_huggingface,
             get_hf_model_detail,
             download_hf_file,
+            download_hf_repo_bundle,
             cancel_download,
+            test_audio_speech,
+            test_audio_transcription,
+            cancel_audio_test,
+            get_audio_model_info,
+            save_audio_bytes,
             get_router_status,
             start_router,
             stop_router,

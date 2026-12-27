@@ -696,12 +696,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "search_huggingface",
-            "description": "Search Hugging Face for local-compatible models (GGUF, Whisper, Sherpa-ONNX, etc.).",
+            "description": "Search Hugging Face for local-compatible models (GGUF, audio.cpp, Whisper, Sherpa-ONNX, etc.).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "formatFilter": { "type": "string", "description": "Optional filter: 'all', 'gguf', 'whisper', 'sherpa', 'image' (default 'gguf')." },
+                    "formatFilter": { "type": "string", "description": "Optional filter: 'all', 'gguf', 'audiocpp', 'whisper', 'onnx' (default 'gguf')." },
                     "sort": { "type": "string", "description": "Sort key: 'downloads', 'likes', 'lastModified' (default 'downloads')." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Max results (default 15)." }
                 },

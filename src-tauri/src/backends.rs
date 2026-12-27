@@ -183,7 +183,7 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
     BackendSpec {
         id: "whisper.cpp",
         name: "whisper.cpp",
-        category: "audio",
+        category: "stt",
         subtitle: "High-speed local speech-to-text transcription server",
         repo: "ggml-org/whisper.cpp",
         license: "MIT",
@@ -223,8 +223,8 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
     BackendSpec {
         id: "sherpa-onnx",
         name: "Sherpa-ONNX",
-        category: "audio",
-        subtitle: "Native C++/ONNX speech runtime for Parakeet, Moonshine, SenseVoice STT & Kokoro/VITS TTS",
+        category: "stt",
+        subtitle: "Native C++/ONNX speech recognition runtime for Parakeet, Moonshine, and SenseVoice STT",
         repo: "k2-fsa/sherpa-onnx",
         license: "Apache-2.0",
         primary_binary: "sherpa-onnx-offline-websocket-server.exe",
@@ -255,6 +255,55 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
                 runtime_kind: "Native",
                 description: "Full Windows x64 shared Release build with both speech recognition and TTS support.",
                 asset_pattern: r"^sherpa-onnx-v.*-win-x64-shared-MD-Release\.tar\.bz2$",
+                companion_asset_pattern: None,
+                recommended_vendor: None,
+            },
+        ],
+    },
+    BackendSpec {
+        id: "audio.cpp",
+        name: "audio.cpp",
+        category: "tts",
+        subtitle: "Native C++/ggml runtime for TTS (Qwen3-TTS, Kokoro, PocketTTS), ASR, and audio models",
+        repo: "0xShug0/audio.cpp",
+        license: "Apache-2.0",
+        primary_binary: "audiocpp_server.exe",
+        routable: true,
+        runtime_note: None,
+        variants: &[
+            VariantSpec {
+                id: "cuda-13",
+                label: "CUDA 13",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 13 audio.cpp server build with cudart runtime DLLs bundled.",
+                asset_pattern: r"^audio-v.*-bin-windows-x64-cuda13\.\d+\.zip$",
+                companion_asset_pattern: Some(r"^audio-v.*-cudart-windows-x64-cuda13\.\d+\.zip$"),
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "cuda-12",
+                label: "CUDA 12",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 12 audio.cpp server build with cudart runtime DLLs bundled.",
+                asset_pattern: r"^audio-v.*-bin-windows-x64-cuda12\.\d+\.zip$",
+                companion_asset_pattern: Some(r"^audio-v.*-cudart-windows-x64-cuda12\.\d+\.zip$"),
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "vulkan",
+                label: "Vulkan",
+                runtime_kind: "Native",
+                description: "Cross-vendor GPU acceleration via Vulkan (NVIDIA, AMD, Intel).",
+                asset_pattern: r"^audio-v.*-bin-windows-x64-vulkan\.zip$",
+                companion_asset_pattern: None,
+                recommended_vendor: None,
+            },
+            VariantSpec {
+                id: "cpu",
+                label: "CPU (Portable)",
+                runtime_kind: "Native",
+                description: "Portable Windows x64 CPU build with zero GPU driver requirements.",
+                asset_pattern: r"^audio-v.*-bin-windows-x64-cpu-portable\.zip$",
                 companion_asset_pattern: None,
                 recommended_vendor: None,
             },
@@ -1450,6 +1499,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "whisper.cpp")
             .expect("whisper.cpp backend spec");
+        assert_eq!(spec.category, "stt");
         let cpu = spec
             .variants
             .iter()
@@ -1459,6 +1509,54 @@ mod tests {
         assert!(re.is_match("whisper-bin-x64.zip"));
         assert!(!re.is_match("whisper-bin-Win32.zip"));
         assert!(!re.is_match("whisper-blas-bin-x64.zip"));
+    }
+
+    #[test]
+    fn audiocpp_variants_match_windows_x64_zips_and_companions() {
+        let spec = BACKEND_CATALOG
+            .iter()
+            .find(|b| b.id == "audio.cpp")
+            .expect("audio.cpp backend spec");
+        assert!(spec.routable);
+        assert_eq!(spec.category, "tts");
+        assert_eq!(spec.primary_binary, "audiocpp_server.exe");
+
+        let cuda13 = spec.variants.iter().find(|v| v.id == "cuda-13").unwrap();
+        let re13 = Regex::new(cuda13.asset_pattern).unwrap();
+        let comp13 = Regex::new(cuda13.companion_asset_pattern.unwrap()).unwrap();
+        assert!(re13.is_match("audio-v0.9.9-bin-windows-x64-cuda13.3.zip"));
+        assert!(re13.is_match("audio-v0.9.8-mr3-acemusic-bin-windows-x64-cuda13.3.zip"));
+        assert!(!re13.is_match("audio-v0.9.9-bin-windows-x64-cuda12.4.zip"));
+        assert!(!re13.is_match("audio-v0.9.9-lib-windows-x64-cuda13.3.zip"));
+        assert!(!re13.is_match("audio-v0.9.9-bin-ubuntu-x64-cuda13.0-colab.tar.gz"));
+        assert!(comp13.is_match("audio-v0.9.9-cudart-windows-x64-cuda13.3.zip"));
+        assert!(!comp13.is_match("audio-v0.9.9-cudart-windows-x64-cuda12.4.zip"));
+        assert!(!comp13.is_match("audio-v0.9.9-cudart-ubuntu-x64-cuda13.3.tar.gz"));
+
+        let cuda12 = spec.variants.iter().find(|v| v.id == "cuda-12").unwrap();
+        let re12 = Regex::new(cuda12.asset_pattern).unwrap();
+        let comp12 = Regex::new(cuda12.companion_asset_pattern.unwrap()).unwrap();
+        assert!(re12.is_match("audio-v0.9.9-bin-windows-x64-cuda12.4.zip"));
+        assert!(!re12.is_match("audio-v0.9.9-bin-windows-x64-cuda13.3.zip"));
+        assert!(!re12.is_match("audio-v0.9.9-lib-windows-x64-cuda12.4.zip"));
+        assert!(comp12.is_match("audio-v0.9.9-cudart-windows-x64-cuda12.4.zip"));
+        assert!(!comp12.is_match("audio-v0.9.9-cudart-windows-x64-cuda13.3.zip"));
+
+        let vulkan = spec.variants.iter().find(|v| v.id == "vulkan").unwrap();
+        let re_vk = Regex::new(vulkan.asset_pattern).unwrap();
+        assert!(re_vk.is_match("audio-v0.9.9-bin-windows-x64-vulkan.zip"));
+        assert!(!re_vk.is_match("audio-v0.9.9-bin-windows-x64-vulkan-portable.zip"));
+        assert!(!re_vk.is_match("audio-v0.9.9-lib-windows-x64-vulkan.zip"));
+        assert!(!re_vk.is_match("audio-v0.9.9-bin-ubuntu-x64-vulkan.tar.gz"));
+        assert!(vulkan.companion_asset_pattern.is_none());
+
+        let cpu = spec.variants.iter().find(|v| v.id == "cpu").unwrap();
+        let re_cpu = Regex::new(cpu.asset_pattern).unwrap();
+        assert!(re_cpu.is_match("audio-v0.9.9-bin-windows-x64-cpu-portable.zip"));
+        assert!(!re_cpu.is_match("audio-v0.9.9-bin-windows-x64-cpu.zip"));
+        assert!(!re_cpu.is_match("audio-v0.9.9-lib-windows-x64-cpu-portable.zip"));
+        assert!(!re_cpu.is_match("audio-v0.9.9-bin-ubuntu-x64-cpu-portable.tar.gz"));
+        assert!(cpu.companion_asset_pattern.is_none());
     }
 
     #[test]

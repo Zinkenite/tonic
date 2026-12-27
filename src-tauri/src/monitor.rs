@@ -591,6 +591,7 @@ const INFERENCE_KEYWORDS: &[&str] = &[
     "llama-server",
     "rustingstrata",
     "whisper-server",
+    "audiocpp_server",
     "sd-server",
     "lemonade",
     "ollama",

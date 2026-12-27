@@ -55,9 +55,23 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
     for item in items.iter() {
         let id = item.id.clone();
         let (default_backend, default_task) = match item.format {
-            "GGUF" => infer_gguf_backend_and_task(&item.name.to_ascii_lowercase()),
-            "GGML" => ("whisper.cpp", "audio"),
-            _ => ("sherpa-onnx", "audio"),
+            "GGUF" => {
+                if let Some((_, ref audio_task, _)) = item.detected_audio {
+                    ("audio.cpp", tonic_task_for_audio_task(audio_task))
+                } else {
+                    infer_gguf_backend_and_task(&item.name.to_ascii_lowercase())
+                }
+            }
+            "GGML" => ("whisper.cpp", "stt"),
+            "Safetensors (audio.cpp)" => {
+                let task = item
+                    .detected_audio
+                    .as_ref()
+                    .map(|(_, t, _)| tonic_task_for_audio_task(t))
+                    .unwrap_or("tts");
+                ("audio.cpp", task)
+            }
+            _ => ("sherpa-onnx", "stt"),
         };
         let ov = overrides.get(&id);
         let backend_id = ov
@@ -70,12 +84,37 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
         let has_installed_backend =
             find_installed_binary_for_backend(state, &backend_id, variant_id.as_deref()).is_some();
         let custom_cmd = ov.and_then(|o| o.custom_cmd.clone());
-        let (routable, backend_note) = compute_model_routability(
+        let audiocpp = ov
+            .and_then(|o| o.audiocpp.as_ref())
+            .and_then(|opts| opts.normalized());
+        let detected_audio_family = item
+            .detected_audio
+            .as_ref()
+            .map(|(f, _, _)| f.as_str())
+            .filter(|f| !f.trim().is_empty())
+            .map(str::to_string);
+        let detected_audio_task = item.detected_audio.as_ref().map(|(_, t, _)| t.clone());
+        let detected_audio_variant = item.detected_audio.as_ref().and_then(|(_, _, v)| v.clone());
+        let (mut routable, mut backend_note) = compute_model_routability(
             state,
             &backend_id,
             has_installed_backend,
             custom_cmd.as_deref(),
         );
+        if backend_id == "audio.cpp"
+            && routable
+            && custom_cmd.as_deref().is_none_or(|c| c.trim().is_empty())
+            && audiocpp
+                .as_ref()
+                .and_then(|o| o.family.as_deref())
+                .is_none()
+            && detected_audio_family.is_none()
+        {
+            routable = false;
+            backend_note = Some(
+                "Select an audio.cpp model family in Configuration to enable routing.".to_string(),
+            );
+        }
 
         results.push(LocalModel {
             id: id.clone(),
@@ -100,6 +139,10 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
             rustingstrata: ov
                 .and_then(|o| o.rustingstrata.as_ref())
                 .and_then(|opts| opts.normalized()),
+            audiocpp,
+            detected_audio_family,
+            detected_audio_task,
+            detected_audio_variant,
             detected_mmproj_path: item.detected_mmproj_path.clone(),
             detected_mmproj_size_bytes: item.detected_mmproj_size_bytes,
             available_mmproj_files: item.available_mmproj_files.clone(),
@@ -130,6 +173,7 @@ struct Found {
     size: u64,
     format: &'static str,
     quant: Option<String>,
+    detected_audio: Option<(String, String, Option<String>)>,
     detected_mmproj_path: Option<String>,
     detected_mmproj_size_bytes: u64,
     available_mmproj_files: Vec<MmprojCandidate>,
@@ -321,6 +365,7 @@ pub fn select_best_mmproj(
 fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
     let mut seen = HashSet::new();
     let mut folders = HashSet::new();
+    let mut safetensors_folders: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
     let mut mmprojs_by_dir: HashMap<PathBuf, Vec<MmprojCandidate>> = HashMap::new();
     let mut gguf_stems_by_dir: HashMap<PathBuf, Vec<String>> = HashMap::new();
@@ -354,14 +399,35 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
                 continue;
             }
 
-            let (target, format, size, quant) = if lower.ends_with(".onnx") {
+            let (target, format, size, quant, pre_detected_audio) = if lower.ends_with(".onnx") {
                 let Some(parent) = path.parent() else {
                     continue;
                 };
                 if !folders.insert(parent.to_owned()) || !parent.join("tokens.txt").is_file() {
                     continue;
                 }
-                (parent, "ONNX (Sherpa)", dir_size(parent), None)
+                (parent, "ONNX (Sherpa)", dir_size(parent), None, None)
+            } else if lower.ends_with(".safetensors") {
+                let Some(parent) = path.parent() else {
+                    continue;
+                };
+                if parent
+                    .ancestors()
+                    .any(|anc| safetensors_folders.contains(anc))
+                {
+                    continue;
+                }
+                let Some(detected) = detect_audiocpp_safetensors_dir(parent) else {
+                    continue;
+                };
+                safetensors_folders.insert(parent.to_owned());
+                (
+                    parent,
+                    "Safetensors (audio.cpp)",
+                    dir_size(parent),
+                    Some("Safetensors".to_string()),
+                    Some(detected),
+                )
             } else {
                 let format = if lower.ends_with(".gguf") {
                     "GGUF"
@@ -378,7 +444,7 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
                 if format == "GGML" && size < 10_000_000 {
                     continue;
                 }
-                (path, format, size, extract_quantization(&filename))
+                (path, format, size, extract_quantization(&filename), None)
             };
             let name = if target == path {
                 target.file_stem()
@@ -412,6 +478,13 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
             } else {
                 None
             };
+            let detected_audio = pre_detected_audio.or_else(|| {
+                if format == "GGUF" {
+                    detect_audiocpp_from_gguf(&name, gguf_meta.as_ref())
+                } else {
+                    None
+                }
+            });
             items.push(Found {
                 id,
                 name,
@@ -420,6 +493,7 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
                 size,
                 format,
                 quant,
+                detected_audio,
                 detected_mmproj_path: None,
                 detected_mmproj_size_bytes: 0,
                 available_mmproj_files: Vec::new(),
@@ -483,6 +557,239 @@ fn normalize_kv_cache_preset(raw: Option<&str>) -> Option<String> {
         Some("q2") => Some("q2".to_string()),
         _ => None,
     }
+}
+
+pub(crate) fn tonic_task_for_audio_task(audio_task: &str) -> &'static str {
+    match audio_task.to_ascii_lowercase().as_str() {
+        "tts" | "clone" | "clon" | "design" => "tts",
+        "asr" | "stt" | "transcribe" => "stt",
+        _ => "audio",
+    }
+}
+
+fn infer_audio_variant_from_name(lower: &str) -> Option<String> {
+    if lower.contains("customvoice")
+        || lower.contains("custom_voice")
+        || lower.contains("custom-voice")
+    {
+        Some("custom_voice".to_string())
+    } else if lower.contains("voicedesign")
+        || lower.contains("voice_design")
+        || lower.contains("voice-design")
+    {
+        Some("voice_design".to_string())
+    } else if lower.contains("-base") || lower.contains("_base") {
+        Some("base".to_string())
+    } else {
+        None
+    }
+}
+
+fn infer_audio_task_from_family_or_category(family: &str, category: Option<&str>) -> String {
+    if let Some(cat) = category {
+        match cat.to_ascii_lowercase().as_str() {
+            "tts" | "speech" | "voice_cloning" => return "tts".to_string(),
+            "asr" | "stt" | "transcription" => return "asr".to_string(),
+            other if !other.is_empty() => return other.to_string(),
+            _ => {}
+        }
+    }
+    let fl = family.to_ascii_lowercase();
+    if fl.contains("tts")
+        || fl.contains("kokoro")
+        || fl.contains("cosyvoice")
+        || fl.contains("fish")
+        || fl.contains("chatterbox")
+        || fl.contains("voxcpm")
+        || fl.contains("zonos")
+        || fl.contains("orpheus")
+        || fl.contains("dia")
+        || fl.contains("piper")
+    {
+        "tts".to_string()
+    } else if fl.contains("asr")
+        || fl.contains("whisper")
+        || fl.contains("transcribe")
+        || fl.contains("parakeet")
+    {
+        "asr".to_string()
+    } else {
+        "tts".to_string()
+    }
+}
+
+pub(crate) fn infer_audiocpp_family_from_name(lower: &str) -> Option<(&'static str, &'static str)> {
+    if lower.contains("qwen3-tts") || lower.contains("qwen3_tts") {
+        Some(("qwen3_tts", "tts"))
+    } else if lower.contains("qwen3-asr") || lower.contains("qwen3_asr") {
+        Some(("qwen3_asr", "asr"))
+    } else if lower.contains("kokoro") {
+        Some(("kokoro_tts", "tts"))
+    } else if lower.contains("pocket-tts") || lower.contains("pocket_tts") {
+        Some(("pocket_tts", "tts"))
+    } else if lower.contains("chatterbox") {
+        if lower.contains("turbo") {
+            Some(("chatterbox_turbo", "tts"))
+        } else {
+            Some(("chatterbox", "tts"))
+        }
+    } else if lower.contains("cosyvoice") {
+        Some(("cosyvoice3", "tts"))
+    } else if lower.contains("irodori-tts") || lower.contains("irodori_tts") {
+        if lower.contains("v5") {
+            Some(("irodori_tts_v5", "tts"))
+        } else {
+            Some(("irodori_tts", "tts"))
+        }
+    } else if lower.contains("indextts") || lower.contains("index-tts") {
+        Some(("index_tts2", "tts"))
+    } else if lower.contains("voxcpm") {
+        if lower.contains("2") {
+            Some(("voxcpm2", "tts"))
+        } else {
+            Some(("voxcpm1", "tts"))
+        }
+    } else if lower.contains("f5-tts") || lower.contains("f5_tts") {
+        Some(("f5_tts", "tts"))
+    } else if lower.contains("chotu-tts") || lower.contains("chotu_tts") {
+        Some(("chotu_tts", "tts"))
+    } else if lower.contains("breezetts") || lower.contains("breeze-tts") {
+        Some(("breeze_tts", "tts"))
+    } else if lower.contains("vibevoice") {
+        if lower.contains("asr") {
+            Some(("vibevoice_asr", "asr"))
+        } else {
+            Some(("vibevoice", "tts"))
+        }
+    } else if lower.contains("zonos") {
+        if lower.contains("3") {
+            Some(("zonos3", "tts"))
+        } else {
+            Some(("zonos2", "tts"))
+        }
+    } else if lower.contains("fish-speech") || lower.contains("fish_audio") {
+        Some(("fish_audio", "tts"))
+    } else if lower.contains("soprano") {
+        Some(("soprano_tts", "tts"))
+    } else if lower.contains("supertonic") {
+        Some(("supertonic", "tts"))
+    } else if lower.contains("neutts") {
+        Some(("neutts", "tts"))
+    } else if lower.contains("outetts") {
+        Some(("outetts", "tts"))
+    } else if lower.contains("voxtral-tts") || lower.contains("voxtral_tts") {
+        Some(("voxtral_tts", "tts"))
+    } else if lower.contains("moss-tts") || lower.contains("moss_tts") {
+        Some(("moss_tts_local", "tts"))
+    } else if lower.contains("kitten-tts") || lower.contains("kittentts") {
+        Some(("kitten_tts", "tts"))
+    } else if lower.contains("longcat-audiodit") || lower.contains("longcat_audiodit") {
+        Some(("longcat_audiodit2", "tts"))
+    } else if lower.contains("xtts") {
+        Some(("xtts_v2", "tts"))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn detect_audiocpp_from_gguf(
+    name: &str,
+    meta: Option<&GgufMemoryMeta>,
+) -> Option<(String, String, Option<String>)> {
+    let lower = name.to_ascii_lowercase();
+    let variant = infer_audio_variant_from_name(&lower);
+
+    if let Some(m) = meta {
+        if let Some(family) = m
+            .audiocpp_family
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let task =
+                infer_audio_task_from_family_or_category(family, m.audiocpp_category.as_deref());
+            return Some((family.to_string(), task, variant));
+        }
+    }
+
+    if let Some((family, task)) = infer_audiocpp_family_from_name(&lower) {
+        return Some((family.to_string(), task.to_string(), variant));
+    }
+
+    if meta
+        .and_then(|m| m.architecture.as_deref())
+        .is_some_and(|a| a.eq_ignore_ascii_case("audiocpp"))
+    {
+        return Some((String::new(), "tts".to_string(), variant));
+    }
+
+    None
+}
+
+pub(crate) fn detect_audiocpp_safetensors_dir(
+    dir: &Path,
+) -> Option<(String, String, Option<String>)> {
+    let dir_name_lower = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let config_path = dir.join("config.json");
+    if let Ok(meta) = std::fs::metadata(&config_path) {
+        if meta.is_file() && meta.len() <= 512 * 1024 {
+            if let Ok(raw) = std::fs::read_to_string(&config_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(spec_family) = val
+                        .get("audiocpp_model_spec")
+                        .or_else(|| val.get("model_spec"))
+                        .and_then(|v| v.get("family"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let cat = val
+                            .get("audiocpp_model_spec")
+                            .or_else(|| val.get("model_spec"))
+                            .and_then(|v| v.get("category"))
+                            .and_then(|v| v.as_str());
+                        let task = infer_audio_task_from_family_or_category(spec_family, cat);
+                        let variant = val
+                            .get("tts_model_type")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        return Some((spec_family.to_string(), task, variant));
+                    }
+
+                    if let Some(model_type) = val.get("model_type").and_then(|v| v.as_str()) {
+                        match model_type.to_ascii_lowercase().as_str() {
+                            "qwen3_tts" => {
+                                let variant = val
+                                    .get("tts_model_type")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string)
+                                    .or_else(|| infer_audio_variant_from_name(&dir_name_lower));
+                                return Some(("qwen3_tts".to_string(), "tts".to_string(), variant));
+                            }
+                            "qwen3_asr" => {
+                                return Some(("qwen3_asr".to_string(), "asr".to_string(), None));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: recognize supported audio.cpp Safetensors folders by directory name
+    // (skipping internal subdirectories like speech_tokenizer).
+    if dir_name_lower.contains("tokenizer") || dir_name_lower.contains("vocoder") {
+        return None;
+    }
+    infer_audiocpp_family_from_name(&dir_name_lower).map(|(family, task)| {
+        (
+            family.to_string(),
+            task.to_string(),
+            infer_audio_variant_from_name(&dir_name_lower),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -561,5 +868,43 @@ mod tests {
             resolve_effective_mmproj(Some("C:\\custom\\proj.gguf"), Some("C:\\m\\mmproj.gguf")),
             Some("C:\\custom\\proj.gguf")
         );
+    }
+
+    #[test]
+    fn detects_audiocpp_gguf_and_qwen3_tts_safetensors_dir() {
+        let meta = GgufMemoryMeta {
+            architecture: Some("audiocpp".into()),
+            audiocpp_family: Some("qwen3_tts".into()),
+            audiocpp_category: Some("tts".into()),
+            ..Default::default()
+        };
+        let detected =
+            detect_audiocpp_from_gguf("qwen3-tts-12hz-1.7b-customvoice-q8_0", Some(&meta)).unwrap();
+        assert_eq!(detected.0, "qwen3_tts");
+        assert_eq!(detected.1, "tts");
+        assert_eq!(detected.2.as_deref(), Some("custom_voice"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let model_dir = dir.path().join("Qwen3-TTS-12Hz-1.7B-CustomVoice");
+        let tok_dir = model_dir.join("speech_tokenizer");
+        std::fs::create_dir_all(&tok_dir).unwrap();
+        std::fs::write(
+            model_dir.join("config.json"),
+            r#"{"model_type":"qwen3_tts","tts_model_type":"custom_voice"}"#,
+        )
+        .unwrap();
+        std::fs::write(model_dir.join("model.safetensors"), b"stub").unwrap();
+        std::fs::write(
+            tok_dir.join("config.json"),
+            r#"{"model_type":"qwen3_tts_tokenizer_12hz"}"#,
+        )
+        .unwrap();
+        std::fs::write(tok_dir.join("model.safetensors"), b"stub").unwrap();
+
+        let sf = detect_audiocpp_safetensors_dir(&model_dir).unwrap();
+        assert_eq!(sf.0, "qwen3_tts");
+        assert_eq!(sf.1, "tts");
+        assert_eq!(sf.2.as_deref(), Some("custom_voice"));
+        assert!(detect_audiocpp_safetensors_dir(&tok_dir).is_none());
     }
 }

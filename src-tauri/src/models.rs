@@ -39,6 +39,14 @@ pub struct LocalModel {
     pub mmproj_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustingstrata: Option<crate::state::RustingStrataOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiocpp: Option<crate::state::AudioCppOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_audio_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_audio_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_audio_variant: Option<String>,
     pub detected_mmproj_path: Option<String>,
     pub detected_mmproj_size_bytes: u64,
     pub available_mmproj_files: Vec<MmprojCandidate>,
@@ -151,6 +159,39 @@ fn deletion_target(model: &LocalModel, roots: &[PathBuf]) -> Result<PathBuf, Str
             if !entry.file_type().map_err(|e| e.to_string())?.is_file()
                 || !(name == ".tonic-managed" || name == "tokens.txt" || name.ends_with(".onnx"))
             {
+                return Err(format!(
+                    "Folder contains other files ({name}). Manage it in Explorer instead."
+                ));
+            }
+        }
+    } else if model.format == "Safetensors (audio.cpp)" {
+        if path.join(".tonic-managed").is_file() {
+            verify_bundle(path)?;
+            return Ok(path.to_owned());
+        }
+        for entry in WalkDir::new(path).min_depth(1).max_depth(3) {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if !entry.file_type().is_file() {
+                return Err(
+                    "Folder contains links or special files. Manage it in Explorer instead.".into(),
+                );
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            let allowed = name == ".tonic-managed"
+                || name == ".gitattributes"
+                || name.ends_with(".safetensors")
+                || name.ends_with(".json")
+                || name.ends_with(".yaml")
+                || name.ends_with(".yml")
+                || name.ends_with(".txt")
+                || name.ends_with(".md")
+                || name.ends_with(".model")
+                || name.ends_with(".tiktoken")
+                || name.ends_with(".bin");
+            if !allowed {
                 return Err(format!(
                     "Folder contains other files ({name}). Manage it in Explorer instead."
                 ));
@@ -286,11 +327,15 @@ struct HfSibling {
 pub async fn search_huggingface(
     state: &AppState,
     query: &str,
-    format_filter: &str, // "gguf" | "onnx" | "whisper" | "all"
+    format_filter: &str, // "gguf" | "audiocpp" | "onnx" | "whisper" | "all"
     sort: &str,          // "downloads" | "likes" | "lastModified"
     limit: u32,
-    task_filter: Option<&str>, // "all" | "chat" | "vision" | "audio" | "image" | "embed"
+    task_filter: Option<&str>, // "all" | "chat" | "vision" | "stt" | "audio" | "image" | "embed"
 ) -> Result<Vec<HfModelSummary>, String> {
+    let format_filter = match format_filter.trim() {
+        "audio.cpp" | "audio-cpp" | "audiocpp" => "audiocpp",
+        other => other,
+    };
     let effective_sort = if format_filter == "whisper" && sort == "downloads" {
         "likes"
     } else {
@@ -307,6 +352,7 @@ pub async fn search_huggingface(
     match format_filter {
         "gguf" => url.push_str("&filter=gguf"),
         "onnx" => url.push_str("&filter=onnx"),
+        "audiocpp" => url.push_str("&author=audio-cpp"),
         _ => {}
     }
     if let Some(pipeline_tag) = hf_pipeline_tag_for_task(task_filter, format_filter) {
@@ -487,10 +533,9 @@ pub async fn get_hf_model_detail(state: &AppState, repo_id: &str) -> Result<HfMo
         .author
         .unwrap_or_else(|| m.id.split('/').next().unwrap_or("community").to_string());
 
-    let mut files: Vec<HfFileEntry> = m
-        .siblings
-        .unwrap_or_default()
-        .into_iter()
+    let raw_siblings = m.siblings.unwrap_or_default();
+    let mut files: Vec<HfFileEntry> = raw_siblings
+        .iter()
         .filter(|s| is_downloadable_hf_file(&s.rfilename, &inferred_backend))
         .map(|s| {
             let file_role = classify_hf_file_role(&s.rfilename).to_string();
@@ -501,7 +546,7 @@ pub async fn get_hf_model_detail(state: &AppState, repo_id: &str) -> Result<HfMo
                     .map(|q| q.eq_ignore_ascii_case("Q4_K_M") || q.eq_ignore_ascii_case("Q5_K_M"))
                     .unwrap_or(false);
             HfFileEntry {
-                rfilename: s.rfilename,
+                rfilename: s.rfilename.clone(),
                 size: s.size.unwrap_or(0),
                 quantization: quant,
                 recommended,
@@ -509,6 +554,33 @@ pub async fn get_hf_model_detail(state: &AppState, repo_id: &str) -> Result<HfMo
             }
         })
         .collect();
+
+    if files.is_empty() && inferred_backend == "audio.cpp" {
+        let bundle_items: Vec<&HfSibling> = raw_siblings
+            .iter()
+            .filter(|s| is_audiocpp_safetensors_bundle_file(&s.rfilename))
+            .collect();
+        let has_config = bundle_items.iter().any(|s| {
+            let l = s.rfilename.to_ascii_lowercase();
+            l == "config.json"
+                || l.ends_with(".json")
+                || l.ends_with(".yaml")
+                || l.ends_with(".yml")
+        });
+        let has_weights = bundle_items
+            .iter()
+            .any(|s| s.rfilename.to_ascii_lowercase().ends_with(".safetensors"));
+        if has_config && has_weights {
+            let total_size: u64 = bundle_items.iter().map(|s| s.size.unwrap_or(0)).sum();
+            files.push(HfFileEntry {
+                rfilename: "__hf_bundle__".to_string(),
+                size: total_size,
+                quantization: Some("Safetensors".to_string()),
+                recommended: true,
+                file_role: "bundle".to_string(),
+            });
+        }
+    }
 
     files.sort_by(|a, b| {
         let role_rank = |r: &str| match r {
@@ -861,6 +933,187 @@ pub async fn download_hf_file(
     }
 }
 
+pub fn is_audiocpp_safetensors_bundle_file(rfilename: &str) -> bool {
+    let norm = rfilename.replace('\\', "/");
+    if norm.starts_with('.') || norm.contains("/.") {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    let leaf = lower.rsplit('/').next().unwrap_or(&lower);
+    if leaf.starts_with("readme")
+        || leaf.starts_with("license")
+        || leaf.starts_with("notice")
+        || leaf.ends_with(".md")
+        || leaf.ends_with(".png")
+        || leaf.ends_with(".jpg")
+        || leaf.ends_with(".jpeg")
+        || leaf.ends_with(".webp")
+        || leaf.ends_with(".wav")
+        || leaf.ends_with(".mp3")
+        || leaf.ends_with(".flac")
+    {
+        return false;
+    }
+    lower.ends_with(".safetensors")
+        || lower.ends_with(".json")
+        || lower.ends_with(".yaml")
+        || lower.ends_with(".yml")
+        || lower.ends_with(".txt")
+        || lower.ends_with(".model")
+        || lower.ends_with(".tiktoken")
+}
+
+pub async fn download_hf_repo_bundle(
+    app: &AppHandle,
+    state: &AppState,
+    repo_id: &str,
+) -> Result<String, String> {
+    let (models_dir, hf_token) = {
+        let s = state.settings.lock().map_err(|e| e.to_string())?;
+        (s.models_dir.clone(), s.hf_token.clone())
+    };
+    let valid = |p: &str| {
+        !p.is_empty()
+            && !p.ends_with(['.', ' '])
+            && !p.contains(['\\', ':'])
+            && p != "."
+            && p != ".."
+            && !p.to_ascii_lowercase().starts_with(".tonic-")
+    };
+    if models_dir.trim().is_empty() || !repo_id.split('/').all(valid) {
+        return Err("Invalid model repository path".into());
+    }
+
+    let url = format!("https://huggingface.co/api/models/{}?blobs=true", repo_id);
+    let mut req = state.http_client.get(&url);
+    if !hf_token.trim().is_empty() {
+        req = req.bearer_auth(hf_token.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Failed to fetch repository file list: {}", e))?;
+    if !resp.status().is_success() {
+        return Err(format!("Hugging Face API returned {}", resp.status()));
+    }
+    let meta: HfApiModel = resp.json().await.map_err(|e| e.to_string())?;
+    let files: Vec<HfSibling> = meta
+        .siblings
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|s| {
+            is_audiocpp_safetensors_bundle_file(&s.rfilename) && s.rfilename.split('/').all(valid)
+        })
+        .collect();
+    let has_config = files.iter().any(|f| {
+        let l = f.rfilename.to_ascii_lowercase();
+        l == "config.json" || l.ends_with(".json") || l.ends_with(".yaml") || l.ends_with(".yml")
+    });
+    if !has_config
+        || !files
+            .iter()
+            .any(|f| f.rfilename.to_ascii_lowercase().ends_with(".safetensors"))
+    {
+        return Err("Repository does not contain a runnable Safetensors audio.cpp bundle.".into());
+    }
+
+    let root = PathBuf::from(&models_dir);
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let real_root = root.canonicalize().map_err(|e| e.to_string())?;
+    let folder_name = repo_id
+        .rsplit('/')
+        .next()
+        .filter(|s| valid(s))
+        .map(str::to_string)
+        .unwrap_or_else(|| repo_id.replace('/', "__"));
+    let final_dir = real_root.join(&folder_name);
+    if !final_dir.starts_with(&real_root) {
+        return Err("Invalid destination directory".into());
+    }
+
+    let dl_id = format!("model:{repo_id}/__hf_bundle__");
+    let job = state.active_downloads.reserve(&dl_id, &final_dir)?;
+    if final_dir.try_exists().map_err(|e| e.to_string())? {
+        verify_bundle(&final_dir)?;
+    }
+
+    let workspace = tempfile::Builder::new()
+        .prefix(".tonic-")
+        .tempdir_in(&real_root)
+        .map_err(|e| e.to_string())?;
+    let stage_dir = workspace.path().join("bundle");
+    fs::create_dir_all(&stage_dir).map_err(|e| e.to_string())?;
+
+    let total_bytes: u64 = files.iter().map(|f| f.size.unwrap_or(0)).sum();
+    let label = format!("{} (Safetensors bundle)", repo_id);
+    let mut completed_bytes: u64 = 0;
+
+    for sibling in &files {
+        if job.token.is_cancelled() {
+            return Err("Download cancelled".into());
+        }
+        let dest = stage_dir.join(&sibling.rfilename);
+        let file_url = format!(
+            "https://huggingface.co/{}/resolve/main/{}",
+            repo_id, sibling.rfilename
+        );
+        let expected = sibling.size.unwrap_or(0);
+        let written = download_file_stream(
+            app,
+            &state.http_client,
+            &file_url,
+            &dest,
+            Some(&hf_token),
+            &dl_id,
+            "model",
+            &label,
+            completed_bytes,
+            total_bytes,
+            &job.token,
+            expected,
+        )
+        .await?;
+        completed_bytes = completed_bytes.saturating_add(written);
+    }
+
+    if job.token.is_cancelled() {
+        return Err("Download cancelled".into());
+    }
+    let stage_for_commit = stage_dir.clone();
+    let final_for_commit = final_dir.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _workspace = workspace;
+        let manifest =
+            serde_json::to_vec(&bundle_files(&stage_for_commit)?).map_err(|e| e.to_string())?;
+        fs::write(stage_for_commit.join(".tonic-managed"), manifest).map_err(|e| e.to_string())?;
+        crate::persistence::activate(&stage_for_commit, &final_for_commit, || Ok(()))
+    })
+    .await
+    .map_err(|e| format!("Bundle activation task failed: {}", e))??;
+
+    invalidate(state);
+    crate::llama_swap::sync_config(state).await?;
+
+    let _ = app.emit(
+        "download-progress",
+        DownloadProgressEvent {
+            id: dl_id,
+            kind: "model".to_string(),
+            label,
+            downloaded_bytes: completed_bytes,
+            total_bytes: if total_bytes > 0 {
+                total_bytes
+            } else {
+                completed_bytes
+            },
+            status: "done".to_string(),
+            error: None,
+        },
+    );
+
+    Ok(final_dir.to_string_lossy().to_string())
+}
+
 pub(crate) fn compute_model_routability(
     state: &AppState,
     backend_id: &str,
@@ -950,7 +1203,11 @@ fn hf_pipeline_tag_for_task(
         Some("vision") => Some("image-text-to-text"),
         Some("image") => Some("text-to-image"),
         Some("embed") => Some("feature-extraction"),
-        Some("audio") if format_filter != "whisper" => Some("automatic-speech-recognition"),
+        Some("tts") => Some("text-to-speech"),
+        Some("stt") if format_filter != "whisper" => Some("automatic-speech-recognition"),
+        Some("audio") if format_filter != "whisper" && format_filter != "audiocpp" => {
+            Some("automatic-speech-recognition")
+        }
         _ => None,
     }
 }
@@ -1165,12 +1422,66 @@ fn infer_hf_backend_and_task_with_meta(
         || repo_lower.contains("sd3")
         || repo_lower.contains("stable-diffusion");
 
+    let is_audiocpp_org_or_tag = owner_lower == "audio-cpp"
+        || tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("audio.cpp") || t.eq_ignore_ascii_case("audiocpp"))
+        || arch_lower.as_deref() == Some("audiocpp");
+    let is_audiocpp_known_name = [
+        "qwen3-tts",
+        "qwen3_tts",
+        "qwen3-asr",
+        "qwen3_asr",
+        "kokoro",
+        "pocket-tts",
+        "pocket_tts",
+        "chatterbox",
+        "cosyvoice",
+        "indextts",
+        "index-tts",
+        "voxcpm",
+        "f5-tts",
+        "f5_tts",
+        "irodori-tts",
+        "irodori_tts",
+        "breezetts",
+        "breeze-tts",
+        "chotu-tts",
+        "chotu_tts",
+        "vibevoice",
+        "zonos",
+        "soprano-tts",
+        "soprano_tts",
+        "supertonic",
+        "neutts",
+        "outetts",
+        "voxtral-tts",
+        "moss-tts",
+        "kitten-tts",
+        "kittentts",
+        "fish-speech",
+        "fish_audio",
+        "longcat-audiodit",
+        "xtts",
+    ]
+    .iter()
+    .any(|kw| {
+        repo_lower.contains(kw)
+            || arch_lower.as_deref().is_some_and(|a| a.contains(kw))
+            || tags.iter().any(|t| t.to_ascii_lowercase().contains(kw))
+    });
+    let is_tts_gguf = pipeline_tag == Some("text-to-speech") && has_gguf;
+    let is_audiocpp_native_family =
+        !is_mlx && !is_ct2 && !has_onnx && (is_audiocpp_known_name || is_tts_gguf);
+
     let backend = if has_sherpa {
         "sherpa-onnx"
     } else if is_mlx {
         "mlx"
     } else if is_ct2 {
         "ctranslate2"
+    } else if is_audiocpp_org_or_tag || is_audiocpp_native_family {
+        "audio.cpp"
     } else if has_whisper && !has_onnx {
         if has_gguf {
             "whisper-gguf"
@@ -1202,15 +1513,30 @@ fn infer_hf_backend_and_task_with_meta(
     };
 
     let task = match pipeline_tag {
-        Some("automatic-speech-recognition")
-        | Some("text-to-speech")
-        | Some("audio-classification") => "audio",
+        Some("text-to-speech") => "tts",
+        Some("automatic-speech-recognition") => "stt",
+        Some("audio-classification") | Some("text-to-audio") | Some("audio-to-audio") => "audio",
         Some("text-to-image") | Some("image-to-image") => "image",
         Some("feature-extraction") | Some("sentence-similarity") => "embed",
         Some("image-text-to-text") => "vision",
         _ => {
             if has_sherpa || has_whisper {
-                "audio"
+                "stt"
+            } else if backend == "audio.cpp" {
+                if repo_lower.contains("tts")
+                    || arch_lower.as_deref().is_some_and(|a| a.contains("tts"))
+                    || tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case("text-to-speech"))
+                {
+                    "tts"
+                } else if repo_lower.contains("asr")
+                    || arch_lower.as_deref().is_some_and(|a| a.contains("asr"))
+                {
+                    "stt"
+                } else {
+                    "audio"
+                }
             } else if is_sd_repo {
                 "image"
             } else {
@@ -1242,7 +1568,10 @@ fn is_downloadable_hf_file(rfilename: &str, inferred_backend: &str) -> bool {
         return lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper"));
     }
 
-    if (lower.ends_with(".gguf") && (inferred_backend == "llama.cpp" || !lower.contains("whisper")))
+    if (lower.ends_with(".gguf")
+        && (inferred_backend == "llama.cpp"
+            || inferred_backend == "audio.cpp"
+            || !lower.contains("whisper")))
         || lower.ends_with(".onnx")
         || (lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper")))
     {
@@ -1417,7 +1746,7 @@ mod tests {
             &tags,
         );
         assert_eq!(backend, "sherpa-onnx");
-        assert_eq!(task, "audio");
+        assert_eq!(task, "stt");
     }
 
     #[test]
@@ -1509,6 +1838,11 @@ mod tests {
             build_hf_search_query("qwen", "gguf").as_deref(),
             Some("qwen")
         );
+        assert_eq!(
+            build_hf_search_query("vibevoice", "audiocpp").as_deref(),
+            Some("vibevoice")
+        );
+        assert_eq!(build_hf_search_query("", "audiocpp"), None);
         assert_eq!(build_hf_search_query("", "all"), None);
     }
 
@@ -1531,10 +1865,24 @@ mod tests {
             Some("feature-extraction")
         );
         assert_eq!(
+            hf_pipeline_tag_for_task(Some("tts"), "gguf"),
+            Some("text-to-speech")
+        );
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("stt"), "onnx"),
+            Some("automatic-speech-recognition")
+        );
+        assert_eq!(
+            hf_pipeline_tag_for_task(Some("stt"), "audiocpp"),
+            Some("automatic-speech-recognition")
+        );
+        assert_eq!(hf_pipeline_tag_for_task(Some("stt"), "whisper"), None);
+        assert_eq!(
             hf_pipeline_tag_for_task(Some("audio"), "onnx"),
             Some("automatic-speech-recognition")
         );
         assert_eq!(hf_pipeline_tag_for_task(Some("audio"), "whisper"), None);
+        assert_eq!(hf_pipeline_tag_for_task(Some("audio"), "audiocpp"), None);
         assert_eq!(hf_pipeline_tag_for_task(Some("all"), "gguf"), None);
         assert_eq!(hf_pipeline_tag_for_task(None, "gguf"), None);
     }
@@ -1552,7 +1900,7 @@ mod tests {
             ],
         );
         assert_eq!(backend, "transformers");
-        assert_eq!(task, "audio");
+        assert_eq!(task, "stt");
 
         let (backend, _) = infer_hf_backend_and_task(
             "dropbox-dash/faster-whisper-large-v3-turbo",
@@ -1580,7 +1928,7 @@ mod tests {
 
         let (backend, task) = infer_hf_backend_and_task("ggerganov/whisper.cpp", None, None, &[]);
         assert_eq!(backend, "whisper.cpp");
-        assert_eq!(task, "audio");
+        assert_eq!(task, "stt");
     }
 
     #[test]
@@ -1657,7 +2005,7 @@ mod tests {
             &["safetensors".to_string(), "parakeet_tdt".to_string()],
         );
         assert_eq!(backend, "safetensors");
-        assert_eq!(task, "audio");
+        assert_eq!(task, "stt");
 
         let (backend, task) = infer_hf_backend_and_task(
             "meta-llama/Llama-3.1-8B-Instruct",
@@ -1703,5 +2051,50 @@ mod tests {
         assert!(parse_hf_gated(Some(&serde_json::json!(true))));
         assert!(parse_hf_gated(Some(&serde_json::json!("auto"))));
         assert!(parse_hf_gated(Some(&serde_json::json!("manual"))));
+    }
+
+    #[test]
+    fn infers_audiocpp_for_qwen3_tts_safetensors_and_audiocpp_gguf_repos() {
+        let (backend, task) = infer_hf_backend_and_task_with_meta(
+            "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            Some("text-to-speech"),
+            None,
+            &[
+                "safetensors".to_string(),
+                "qwen3_tts".to_string(),
+                "text-to-speech".to_string(),
+            ],
+            Some("qwen3_tts"),
+            Some(&[
+                "config.json",
+                "model.safetensors",
+                "speech_tokenizer/model.safetensors",
+            ]),
+        );
+        assert_eq!(backend, "audio.cpp");
+        assert_eq!(task, "tts");
+
+        let (backend, task) = infer_hf_backend_and_task_with_meta(
+            "audio-cpp/audio.cpp-gguf",
+            Some("text-to-speech"),
+            None,
+            &["audio.cpp".to_string(), "gguf".to_string()],
+            None,
+            Some(&[
+                "Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
+            ]),
+        );
+        assert_eq!(backend, "audio.cpp");
+        assert_eq!(task, "tts");
+        assert!(is_downloadable_hf_file(
+            "Qwen3-TTS-12Hz-1.7B-CustomVoice-GGUF/qwen3-tts-12hz-1.7b-customvoice-q8_0.gguf",
+            &backend
+        ));
+        assert!(is_audiocpp_safetensors_bundle_file("config.json"));
+        assert!(is_audiocpp_safetensors_bundle_file(
+            "speech_tokenizer/model.safetensors"
+        ));
+        assert!(!is_audiocpp_safetensors_bundle_file("README.md"));
+        assert!(!is_audiocpp_safetensors_bundle_file(".gitattributes"));
     }
 }

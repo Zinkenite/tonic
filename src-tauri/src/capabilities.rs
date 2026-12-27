@@ -81,6 +81,21 @@ impl ModelCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCppSpecMeta {
+    #[serde(default)]
+    pub tasks: Vec<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub request_options: Vec<String>,
+    #[serde(default)]
+    pub required_options: Vec<String>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct GgufMemoryMeta {
@@ -118,6 +133,12 @@ pub struct GgufMemoryMeta {
     pub active_params_per_token: Option<u64>,
     #[serde(default)]
     pub routed_expert_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiocpp_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiocpp_category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiocpp_spec: Option<AudioCppSpecMeta>,
 }
 
 #[derive(Debug, Default)]
@@ -126,6 +147,9 @@ struct GgufHeaderMeta {
     file_type: Option<u64>,
     alignment: Option<u64>,
     architecture: Option<String>,
+    audiocpp_family: Option<String>,
+    audiocpp_category: Option<String>,
+    audiocpp_spec: Option<AudioCppSpecMeta>,
     parameter_count: Option<u64>,
     context_length: Option<u64>,
     chat_template: Option<String>,
@@ -403,6 +427,26 @@ fn read_gguf_header_meta_from_reader<R: Read + Seek>(
             meta.alignment = read_gguf_int(reader, vtype).ok().flatten();
         } else if key == "general.architecture" && vtype == 8 {
             meta.architecture = read_gguf_string(reader, 256).ok().flatten();
+        } else if key == "audiocpp.model_spec.family" && vtype == 8 {
+            meta.audiocpp_family = read_gguf_string(reader, 256).ok().flatten();
+        } else if key == "audiocpp.model_spec.json" && vtype == 8 {
+            if let Some(raw_spec) = read_gguf_string(reader, 256 * 1024).ok().flatten() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_spec) {
+                    if meta.audiocpp_family.is_none() {
+                        meta.audiocpp_family = val
+                            .get("family")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                    }
+                    if meta.audiocpp_category.is_none() {
+                        meta.audiocpp_category = val
+                            .get("category")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                    }
+                    meta.audiocpp_spec = Some(parse_audiocpp_spec_meta(&val));
+                }
+            }
         } else if key == "general.parameter_count" {
             match read_gguf_int(reader, vtype) {
                 Ok(v) => meta.parameter_count = v.or(meta.parameter_count),
@@ -546,6 +590,79 @@ fn read_gguf_header_meta_from_reader<R: Read + Seek>(
     Some(meta)
 }
 mod tensors;
+
+fn parse_audiocpp_spec_meta(val: &serde_json::Value) -> AudioCppSpecMeta {
+    let mut out = AudioCppSpecMeta::default();
+
+    if let Some(arr) = val.get("tasks").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let lower = s.to_ascii_lowercase();
+                if !out.tasks.contains(&lower) {
+                    out.tasks.push(lower);
+                }
+            }
+        }
+    }
+
+    if let Some(obj) = val.get("capabilities").and_then(|v| v.as_object()) {
+        for vals in obj.values() {
+            if let Some(arr) = vals.as_array() {
+                for item in arr {
+                    if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let lower = s.to_ascii_lowercase();
+                        if !out.capabilities.contains(&lower) {
+                            out.capabilities.push(lower);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(arr) = val
+        .get("options")
+        .and_then(|o| o.get("request"))
+        .and_then(|v| v.as_array())
+    {
+        for item in arr {
+            let Some(name) = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if !out.request_options.contains(&lower) {
+                out.request_options.push(lower.clone());
+            }
+            if item.get("required").and_then(|v| v.as_bool()) == Some(true)
+                && !out.required_options.contains(&lower)
+            {
+                out.required_options.push(lower);
+            }
+        }
+    }
+
+    if let Some(arr) = val.get("languages").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            // Skip descriptive summaries such as "80+ languages"
+            if s.contains(' ') || s.contains('+') {
+                continue;
+            }
+            if !out.languages.iter().any(|l| l.eq_ignore_ascii_case(s)) {
+                out.languages.push(s.to_string());
+            }
+        }
+    }
+
+    out
+}
 
 fn read_gguf_header_meta_opts(path: &Path, include_chat_template: bool) -> Option<GgufHeaderMeta> {
     let file = File::open(path).ok()?;
@@ -698,6 +815,9 @@ fn build_gguf_memory_meta(meta: GgufHeaderMeta) -> GgufMemoryMeta {
         total_params: meta.parameter_count,
         active_params_per_token: None,
         routed_expert_fraction: None,
+        audiocpp_family: meta.audiocpp_family,
+        audiocpp_category: meta.audiocpp_category,
+        audiocpp_spec: meta.audiocpp_spec,
     };
     let (total_params, active_params, routed_fraction) = estimate_params_and_active(
         &out,
@@ -1375,5 +1495,50 @@ mod tests {
         assert_eq!(meta.expert_used_count, Some(8));
         assert!(meta.total_params.unwrap_or(0) > 25_000_000_000);
         assert!(meta.active_params_per_token.unwrap_or(0) < 4_500_000_000);
+    }
+
+    #[test]
+    fn parses_audiocpp_spec_capabilities_and_request_options() {
+        let kokoro: serde_json::Value = serde_json::json!({
+            "family": "kokoro_tts",
+            "category": "tts",
+            "tasks": ["tts"],
+            "capabilities": { "tts": ["built_in_voices", "long_form"] },
+            "languages": ["en-us", "en-gb", "zh"],
+            "options": {
+                "request": [
+                    { "name": "voice_id", "required": false },
+                    { "name": "language", "required": false },
+                    { "name": "speed", "required": false }
+                ]
+            }
+        });
+        let spec = parse_audiocpp_spec_meta(&kokoro);
+        assert_eq!(spec.tasks, vec!["tts"]);
+        assert!(spec.capabilities.contains(&"built_in_voices".to_string()));
+        assert!(spec.request_options.contains(&"voice_id".to_string()));
+        assert!(spec.request_options.contains(&"language".to_string()));
+        assert!(!spec.request_options.contains(&"instruct".to_string()));
+        assert_eq!(spec.languages, vec!["en-us", "en-gb", "zh"]);
+
+        let f5: serde_json::Value = serde_json::json!({
+            "family": "f5_tts",
+            "category": "tts",
+            "tasks": ["tts", "clone"],
+            "capabilities": { "clone": ["speaker_reference"] },
+            "languages": ["en", "80+ languages"],
+            "options": {
+                "request": [
+                    { "name": "reference_text", "required": true },
+                    { "name": "speed", "required": false }
+                ]
+            }
+        });
+        let f5_spec = parse_audiocpp_spec_meta(&f5);
+        assert!(f5_spec
+            .capabilities
+            .contains(&"speaker_reference".to_string()));
+        assert_eq!(f5_spec.required_options, vec!["reference_text"]);
+        assert_eq!(f5_spec.languages, vec!["en"]);
     }
 }

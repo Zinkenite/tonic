@@ -84,6 +84,7 @@ const CONCURRENCY_LABELS: Record<ConcurrencyMode, string> = {
 type ConsoleTab = "logs" | "yaml" | "connect";
 type LogLevelFilter = "all" | "info" | "warn" | "error";
 type SnippetTab = "powershell" | "curl" | "python" | "apps";
+type SnippetEndpoint = "chat" | "tts" | "stt";
 
 const MAX_LOG_BUFFER = 500;
 
@@ -197,6 +198,15 @@ function summarizeProcessCmd(cmd: string): string[] {
       tags.push(tok.slice("--provider=".length));
     } else if (tok === "--embedding") {
       tags.push("embed");
+    } else if (tok === "--family" && next) {
+      tags.push(next);
+      i++;
+    } else if (tok === "--task" && next) {
+      tags.push(next);
+      i++;
+    } else if (tok === "--backend" && next) {
+      tags.push(next);
+      i++;
     }
   }
 
@@ -335,6 +345,7 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
 
   // Connect & Smoke Test
   const [snippetTab, setSnippetTab] = useState<SnippetTab>("powershell");
+  const [snippetEndpoint, setSnippetEndpoint] = useState<SnippetEndpoint>("chat");
   const [testModelId, setTestModelId] = useState("");
   const [testPrompt, setTestPrompt] = useState("Reply with just: OK");
   const [testBusy, setTestBusy] = useState(false);
@@ -548,10 +559,79 @@ export const MonitorView: React.FC<MonitorViewProps> = ({
   const endpointUrl = routerStatus?.endpointUrl ?? "http://127.0.0.1:8080/v1";
   const anthropicBaseUrl = endpointUrl.replace(/\/v1\/?$/, "");
   const exampleModel = testModelId || "your-model-id";
+  const exampleTtsModel =
+    localModels.find((m) => m.task === "tts" && m.routable)?.id ??
+    localModels.find((m) => m.task === "tts")?.id ??
+    "your-tts-model-id";
+  const exampleSttModel =
+    localModels.find((m) => m.task === "stt" && m.routable)?.id ??
+    localModels.find((m) => m.task === "stt")?.id ??
+    "your-stt-model-id";
   const selectedTestMeta = testModelId ? localModelById.get(testModelId) : null;
   const isEmbedTest = selectedTestMeta?.task === "embed";
 
   const snippetText = useMemo(() => {
+    if (snippetEndpoint === "tts") {
+      if (snippetTab === "powershell") {
+        return `$body = @{
+  model    = "${exampleTtsModel}"
+  voice    = "Vivian"
+  input    = "Hello from Tonic!"
+  instruct = "Speak warmly and clearly"
+} | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "${endpointUrl}/audio/speech" \`
+  -ContentType "application/json" -Body $body -OutFile "speech.wav"`;
+      }
+      if (snippetTab === "curl") {
+        return `curl ${endpointUrl}/audio/speech \\
+  -H "Content-Type: application/json" \\
+  -d '{"model":"${exampleTtsModel}","voice":"Vivian","input":"Hello from Tonic!","instruct":"Speak warmly and clearly"}' \\
+  -o speech.wav`;
+      }
+      if (snippetTab === "python") {
+        return `from openai import OpenAI
+client = OpenAI(base_url="${endpointUrl}", api_key="tonic")
+with client.audio.speech.with_streaming_response.create(
+    model="${exampleTtsModel}",
+    voice="Vivian",
+    input="Hello from Tonic!",
+    extra_body={"instruct": "Speak warmly and clearly"},
+) as resp:
+    resp.stream_to_file("speech.wav")`;
+      }
+      return `OpenAI Speech URL:  ${endpointUrl}/audio/speech
+API Key:            tonic (any non-empty string)
+TTS Model ID:       ${exampleTtsModel}
+Output Format:      audio/wav (OpenAI-compatible /v1/audio/speech)`;
+    }
+
+    if (snippetEndpoint === "stt") {
+      if (snippetTab === "powershell") {
+        return `curl.exe -s ${endpointUrl}/audio/transcriptions \`
+  -F "model=${exampleSttModel}" \`
+  -F "file=@sample.wav"`;
+      }
+      if (snippetTab === "curl") {
+        return `curl ${endpointUrl}/audio/transcriptions \\
+  -F "model=${exampleSttModel}" \\
+  -F "file=@sample.wav"`;
+      }
+      if (snippetTab === "python") {
+        return `from openai import OpenAI
+client = OpenAI(base_url="${endpointUrl}", api_key="tonic")
+with open("sample.wav", "rb") as audio:
+    resp = client.audio.transcriptions.create(
+        model="${exampleSttModel}",
+        file=audio,
+    )
+print(resp.text)`;
+      }
+      return `OpenAI Transcribe:  ${endpointUrl}/audio/transcriptions
+API Key:            tonic (any non-empty string)
+STT Model ID:       ${exampleSttModel}
+Formats:            WAV (and MP3/FLAC/OGG for audio.cpp)`;
+    }
+
     if (snippetTab === "powershell") {
       if (isEmbedTest) {
         return `$body = @{
@@ -598,7 +678,16 @@ Anthropic Base URL: ${anthropicBaseUrl}
 API Key:            tonic (any non-empty string)
 Model ID:           ${exampleModel}
 Clients:            Open WebUI, Continue, Cursor, Cline, Claude Code`;
-  }, [snippetTab, endpointUrl, anthropicBaseUrl, exampleModel, isEmbedTest]);
+  }, [
+    snippetTab,
+    snippetEndpoint,
+    endpointUrl,
+    anthropicBaseUrl,
+    exampleModel,
+    exampleTtsModel,
+    exampleSttModel,
+    isEmbedTest,
+  ]);
 
   const handleRunSmokeTest = async () => {
     if (!testModelId || !isRunning) return;
@@ -1923,10 +2012,34 @@ Clients:            Open WebUI, Continue, Cursor, Cline, Claude Code`;
 
             {/* Client Snippets */}
             <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-[11px] font-semibold uppercase tracking-wider text-[#c7d0e2]">
-                  <Code2 className="w-3.5 h-3.5 text-[#f5b038]" />
-                  <span>Connect Client</span>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-[#c7d0e2]">
+                    <Code2 className="w-3.5 h-3.5 text-[#f5b038]" />
+                    <span>Connect Client</span>
+                  </div>
+                  <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-[#111620] border border-[#1d2534]">
+                    {(
+                      [
+                        { id: "chat", label: "Chat" },
+                        { id: "tts", label: "Speech" },
+                        { id: "stt", label: "Transcribe" },
+                      ] as { id: SnippetEndpoint; label: string }[]
+                    ).map((ep) => (
+                      <button
+                        key={ep.id}
+                        type="button"
+                        onClick={() => setSnippetEndpoint(ep.id)}
+                        className={`px-2 py-0.5 rounded-md text-[10px] font-medium cursor-pointer transition-colors ${
+                          snippetEndpoint === ep.id
+                            ? "bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30"
+                            : "text-[#7c879c] hover:text-[#e6ecf5] border border-transparent"
+                        }`}
+                      >
+                        {ep.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
                 <div className="flex items-center gap-1">
                   {(

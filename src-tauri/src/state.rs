@@ -152,6 +152,83 @@ impl RustingStrataOptions {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioCppOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compute_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instruct: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u32>,
+}
+
+impl AudioCppOptions {
+    pub fn normalized(&self) -> Option<Self> {
+        let trim_opt = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let family = trim_opt(&self.family);
+        let audio_task = trim_opt(&self.audio_task);
+        let compute_backend = self.compute_backend.as_deref().and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "cuda" => Some("cuda".to_string()),
+                "vulkan" => Some("vulkan".to_string()),
+                "cpu" => Some("cpu".to_string()),
+                "cpu-optimized" => Some("cpu-optimized".to_string()),
+                "hip" | "rocm" => Some("hip".to_string()),
+                _ => None,
+            }
+        });
+        let voice_id = trim_opt(&self.voice_id);
+        let instruct = trim_opt(&self.instruct);
+        let language = trim_opt(&self.language);
+        let voice_ref = trim_opt(&self.voice_ref);
+        let reference_text = trim_opt(&self.reference_text);
+        let threads = self.threads.filter(|&n| n > 0 && n <= 256);
+
+        if family.is_none()
+            && audio_task.is_none()
+            && compute_backend.is_none()
+            && voice_id.is_none()
+            && instruct.is_none()
+            && language.is_none()
+            && voice_ref.is_none()
+            && reference_text.is_none()
+            && threads.is_none()
+        {
+            None
+        } else {
+            Some(Self {
+                family,
+                audio_task,
+                compute_backend,
+                voice_id,
+                instruct,
+                language,
+                voice_ref,
+                reference_text,
+                threads,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOverride {
@@ -178,6 +255,8 @@ pub struct ModelOverride {
     pub mmproj_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustingstrata: Option<RustingStrataOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiocpp: Option<AudioCppOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -257,6 +336,7 @@ impl std::ops::Deref for AppState {
 }
 pub struct SharedState {
     pub pending_loads: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
+    pub pending_audio_tests: Mutex<HashMap<String, tokio_util::sync::CancellationToken>>,
     pub lifecycle: tokio::sync::Mutex<()>,
     pub config_writer: Mutex<()>,
     pub inventory: Mutex<Option<crate::models::Inventory>>,
@@ -324,6 +404,7 @@ impl AppState {
 
         let state = Self(Arc::new(SharedState {
             pending_loads: Default::default(),
+            pending_audio_tests: Default::default(),
             lifecycle: Default::default(),
             config_writer: Default::default(),
             inventory: Default::default(),

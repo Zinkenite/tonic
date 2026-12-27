@@ -3,6 +3,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AppSettings,
   AppUpdateState,
+  AudioModelLiveInfo,
+  AudioSpeechTestRequest,
+  AudioSpeechTestResult,
+  AudioTranscriptionTestRequest,
+  AudioTranscriptionTestResult,
   BackendsPayload,
   ChatConversation,
   ChatConversationSummary,
@@ -92,8 +97,23 @@ export const api = {
     invoke<HfModelDetail>("get_hf_model_detail", { repoId }),
   downloadHfFile: (repoId: string, filename: string, expectedSize: number) =>
     invoke<string>("download_hf_file", { repoId, filename, expectedSize }),
+  downloadHfRepoBundle: (repoId: string) =>
+    invoke<string>("download_hf_repo_bundle", { repoId }),
   cancelDownload: (downloadId: string) =>
     invoke<void>("cancel_download", { downloadId }),
+
+  testAudioSpeech: (request: AudioSpeechTestRequest) =>
+    invoke<AudioSpeechTestResult>("test_audio_speech", { request }),
+  testAudioTranscription: (request: AudioTranscriptionTestRequest) =>
+    invoke<AudioTranscriptionTestResult>("test_audio_transcription", {
+      request,
+    }),
+  cancelAudioTest: (requestId: string) =>
+    invoke<void>("cancel_audio_test", { requestId }),
+  getAudioModelInfo: (modelId: string) =>
+    invoke<AudioModelLiveInfo>("get_audio_model_info", { modelId }),
+  saveAudioBytes: (path: string, audioBase64: string) =>
+    invoke<void>("save_audio_bytes", { path, audioBase64 }),
 
   getRouterStatus: () => invoke<RouterStatus>("get_router_status"),
   startRouter: (restart = false) => invoke<RouterStatus>("start_router", { restart }),

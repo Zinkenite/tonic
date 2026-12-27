@@ -6,12 +6,12 @@ Tonic separates **inference runtimes** (`src-tauri/src/backends.rs`) from **mode
 
 `BACKEND_CATALOG` in `src-tauri/src/backends.rs` is a static list of Windows x64 upstream GitHub release specs. Each `BackendSpec` defines:
 
-- `id`, `category` (`router` | `llm` | `audio` | `image`), `repo` (`owner/repo`), `primary_binary`, `routable`, optional `runtime_note`, and `variants`.
-- Each `VariantSpec` supplies a regex `asset_pattern` and an optional `companion_asset_pattern` (used to auto-download `cudart` DLL archives alongside CUDA builds for `llama.cpp`, `ik_llama.cpp`, and `stable-diffusion.cpp`).
+- `id`, `category` (`router` | `llm` | `tts` | `stt` | `image`), `repo` (`owner/repo`), `primary_binary`, `routable`, optional `runtime_note`, and `variants`.
+- Each `VariantSpec` supplies a regex `asset_pattern` and an optional `companion_asset_pattern` (used to auto-download `cudart` DLL archives alongside CUDA builds for `llama.cpp`, `ik_llama.cpp`, `audio.cpp`, and `stable-diffusion.cpp`).
 - **Release selection:** `fetch_repo_release` fetches the 10 most recent GitHub releases and picks the newest release containing at least one asset matching any configured variant regex (falling back to the first release with `"win"` in an asset name).
 - **Archive formats & direct executables:** `extract_archive_with_progress` in `archives.rs` supports `.zip`, `.tar.bz2`/`.tbz2`, and `.tar.gz`/`.tgz`. `stage_downloaded_asset` in `backends.rs` also stages direct `.exe` release assets (such as `rustingstrata-windows-x86_64.exe`) as `spec.primary_binary`.
 - **Routable vs. non-routable backends:**
-  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `rustingstrata`, `whisper.cpp`, `sherpa-onnx`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
+  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `rustingstrata`, `whisper.cpp`, `sherpa-onnx`, `audio.cpp`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
   - `routable: false` (`llama-swap` itself, or any future library/CLI runtime) means models assigned to that backend are **not** emitted into `llama-swap-config.yaml` unless the user sets a per-model `customCmd` or switches the model to a `CustomBackend`.
 
 ### Variant selection
@@ -31,9 +31,10 @@ The [GGUF directory reader](../../src-tauri/src/capabilities/tensors.rs) records
 
 | Detected format | Matching rule | Default backend | Default task |
 | --- | --- | --- | --- |
-| GGUF | `*.gguf` (skips filenames containing `mmproj`) | `stable-diffusion.cpp` for `flux`/`sdxl`/`sd3`/`stable-diffusion`; otherwise `llama.cpp` | `image`, `embed`, `vision`, or `chat` (inferred from filename) |
-| Whisper GGML | `*.bin` containing `ggml` or `whisper`, size >= 10 MB | `whisper.cpp` | `audio` |
-| Sherpa-ONNX directory | Folder containing `*.onnx` and `tokens.txt` (deduplicated per folder) | `sherpa-onnx` | `audio` |
+| GGUF | `*.gguf` (skips filenames containing `mmproj`) | `audio.cpp` when `audiocpp.model_spec.*` metadata or audio.cpp family name is present; `stable-diffusion.cpp` for `flux`/`sdxl`/`sd3`/`stable-diffusion`; otherwise `llama.cpp` | `tts`, `stt`, `audio`, `image`, `embed`, `vision`, or `chat` |
+| Whisper GGML | `*.bin` containing `ggml` or `whisper`, size >= 10 MB | `whisper.cpp` | `stt` |
+| Sherpa-ONNX directory | Folder containing `*.onnx` and `tokens.txt` (deduplicated per folder) | `sherpa-onnx` | `stt` |
+| Safetensors (`audio.cpp`) directory | Folder containing `config.json` with a supported `audio.cpp` `model_type` (e.g. `qwen3_tts`, `qwen3_asr`) and `*.safetensors` (ancestors deduplicated so nested `speech_tokenizer/` is not split) | `audio.cpp` | `tts` or `stt` |
 
 ### Cross-Boundary Contract: Derived Model IDs
 
@@ -70,4 +71,4 @@ Run `pnpm test:browser` on Node 22.13+ for synthetic hardware and ranking tests.
 
 [Deletion](../../src-tauri/src/models.rs) rescans and matches both model ID and path. Reject configured roots, their ancestors, linked targets and paths outside the source root. Use the Recycle Bin. Show the path and folder scope in the confirmation.
 
-Sherpa bundles require ONNX weights alongside tokens.txt. Managed bundles record relative file names and lengths in `.tonic-managed`. Verify that manifest before replacement or removal. It cannot detect same-size edits. Unmanaged folders cannot be replaced automatically. Their deletion check allows only plain ONNX files and tokens.txt. Refer mixed folders to Explorer.
+Sherpa and `audio.cpp` Safetensors bundles record relative file names and lengths in `.tonic-managed` when downloaded by Tonic. Verify that manifest before replacement or removal. It cannot detect same-size edits. Unmanaged folders cannot be replaced automatically. Their deletion check allows only expected model/config/tokenizer files. Refer mixed folders to Explorer.

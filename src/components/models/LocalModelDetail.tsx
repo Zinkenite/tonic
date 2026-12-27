@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Info,
   MessageSquare,
+  Mic,
   Play,
   RotateCcw,
   SlidersHorizontal,
@@ -17,6 +18,7 @@ import {
   Star,
   Terminal,
   Trash2,
+  Volume2,
   X,
 } from "lucide-react";
 import { api } from "../../api";
@@ -33,6 +35,11 @@ import {
   describeModelArchitecture,
 } from "../../lib/modelAdvisor";
 import { Select } from "../Select";
+import {
+  getPresetVoicesForModel,
+  ModelAudioTestTab,
+  resolveAudioTestContract,
+} from "./ModelAudioTestTab";
 import { ModelBenchmarkTab } from "./ModelBenchmarkTab";
 import {
   buildBenchmarkCacheKey,
@@ -50,6 +57,8 @@ import {
 } from "./modelUtils";
 import {
   formatBytes,
+  type AudioCppComputeBackend,
+  type AudioCppOptions,
   type BackendsPayload,
   type ConcurrencyMode,
   type GpuFitMode,
@@ -64,8 +73,21 @@ import {
   type SystemSnapshot,
 } from "../../types";
 
-export type DetailTab = "config" | "benchmark" | "details" | "yaml";
+export type DetailTab = "config" | "benchmark" | "audio-test" | "details" | "yaml";
 export type GpuOffloadUiMode = "auto-fit" | "all" | "cpu" | "manual";
+
+const AUDIOCPP_FAMILIES: { value: string; label: string }[] = [
+  { value: "qwen3_tts", label: "Qwen3-TTS (qwen3_tts)" },
+  { value: "kokoro_tts", label: "Kokoro TTS (kokoro_tts)" },
+  { value: "pocket_tts", label: "PocketTTS (pocket_tts)" },
+  { value: "cosyvoice", label: "CosyVoice (cosyvoice)" },
+  { value: "irodori_tts", label: "Irodori-TTS (irodori_tts)" },
+  { value: "indextts", label: "IndexTTS (indextts)" },
+  { value: "voxcpm", label: "VoxCPM (voxcpm)" },
+  { value: "chotu_tts", label: "Chotu-TTS (chotu_tts)" },
+  { value: "breezetts", label: "BreezeTTS (breezetts)" },
+  { value: "qwen3_asr", label: "Qwen3-ASR (qwen3_asr)" },
+];
 
 export interface LocalModelFormState {
   formBackend: string;
@@ -87,6 +109,85 @@ export interface LocalModelFormState {
   formStrataMtpDrafts: string;
   formStrataPleRows: "" | RustingStrataPleRows;
   formStrataArena: boolean;
+  formAudioFamily: string;
+  formAudioTask: string;
+  formAudioComputeBackend: "" | AudioCppComputeBackend;
+  formAudioVoiceId: string;
+  formAudioInstruct: string;
+  formAudioLanguage: string;
+  formAudioVoiceRef: string;
+  formAudioReferenceText: string;
+  formAudioThreads: string;
+}
+
+export function buildAudioCppOptionsFromForm(
+  form: LocalModelFormState,
+): AudioCppOptions | null {
+  if (form.formBackend !== "audio.cpp") return null;
+  const trim = (s: string) => {
+    const t = s.trim();
+    return t ? t : null;
+  };
+  const family = trim(form.formAudioFamily);
+  const audioTask = trim(form.formAudioTask);
+  const computeBackend = form.formAudioComputeBackend || null;
+  const voiceId = trim(form.formAudioVoiceId);
+  const instruct = trim(form.formAudioInstruct);
+  const language = trim(form.formAudioLanguage);
+  const voiceRef = trim(form.formAudioVoiceRef);
+  const referenceText = trim(form.formAudioReferenceText);
+  const parsedThreads = form.formAudioThreads.trim()
+    ? Number(form.formAudioThreads)
+    : null;
+  const threads =
+    parsedThreads !== null &&
+    Number.isInteger(parsedThreads) &&
+    parsedThreads > 0 &&
+    parsedThreads <= 256
+      ? parsedThreads
+      : null;
+
+  if (
+    !family &&
+    !audioTask &&
+    !computeBackend &&
+    !voiceId &&
+    !instruct &&
+    !language &&
+    !voiceRef &&
+    !referenceText &&
+    threads === null
+  ) {
+    return null;
+  }
+  return {
+    ...(family ? { family } : {}),
+    ...(audioTask ? { audioTask } : {}),
+    ...(computeBackend ? { computeBackend } : {}),
+    ...(voiceId ? { voiceId } : {}),
+    ...(instruct ? { instruct } : {}),
+    ...(language ? { language } : {}),
+    ...(voiceRef ? { voiceRef } : {}),
+    ...(referenceText ? { referenceText } : {}),
+    ...(threads !== null ? { threads } : {}),
+  };
+}
+
+function sameAudioCppOptions(
+  a: AudioCppOptions | null | undefined,
+  b: AudioCppOptions | null | undefined,
+): boolean {
+  return (
+    (a?.family ?? null) === (b?.family ?? null) &&
+    (a?.audioTask ?? null) === (b?.audioTask ?? null) &&
+    (a?.computeBackend ?? null) === (b?.computeBackend ?? null) &&
+    (a?.voiceId ?? null) === (b?.voiceId ?? null) &&
+    (a?.instruct ?? null) === (b?.instruct ?? null) &&
+    (a?.language ?? null) === (b?.language ?? null) &&
+    (a?.voiceRef ?? null) === (b?.voiceRef ?? null) &&
+    (a?.referenceText ?? null) === (b?.referenceText ?? null) &&
+    (a?.threads ?? null) === (b?.threads ?? null)
+  );
 }
 
 export function buildRustingStrataOptionsFromForm(
@@ -199,6 +300,18 @@ export function buildFormFromModel(m: LocalModel): LocalModelFormState {
         : "",
     formStrataPleRows: m.rustingstrata?.pleRows ?? "",
     formStrataArena: Boolean(m.rustingstrata?.arena),
+    formAudioFamily: m.audiocpp?.family ?? "",
+    formAudioTask: m.audiocpp?.audioTask ?? "",
+    formAudioComputeBackend: m.audiocpp?.computeBackend ?? "",
+    formAudioVoiceId: m.audiocpp?.voiceId ?? "",
+    formAudioInstruct: m.audiocpp?.instruct ?? "",
+    formAudioLanguage: m.audiocpp?.language ?? "",
+    formAudioVoiceRef: m.audiocpp?.voiceRef ?? "",
+    formAudioReferenceText: m.audiocpp?.referenceText ?? "",
+    formAudioThreads:
+      m.audiocpp?.threads !== null && m.audiocpp?.threads !== undefined
+        ? String(m.audiocpp.threads)
+        : "",
   };
 }
 
@@ -256,6 +369,10 @@ export function isModelFormDirty(
     !sameRustingStrataOptions(
       buildRustingStrataOptionsFromForm(form),
       model.backendId === "rustingstrata" ? model.rustingstrata : null,
+    ) ||
+    !sameAudioCppOptions(
+      buildAudioCppOptionsFromForm(form),
+      model.backendId === "audio.cpp" ? model.audiocpp : null,
     )
   );
 }
@@ -330,6 +447,19 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
         form.formStrataArena,
     ),
   );
+  const [audioDefaultsOpen, setAudioDefaultsOpen] = useState(
+    Boolean(
+      form.formAudioVoiceId.trim() ||
+        form.formAudioInstruct.trim() ||
+        form.formAudioLanguage.trim() ||
+        form.formAudioVoiceRef.trim() ||
+        form.formAudioReferenceText.trim() ||
+        form.formAudioThreads.trim(),
+    ),
+  );
+  const [audioFamilyOverrideOpen, setAudioFamilyOverrideOpen] = useState(
+    Boolean(form.formAudioFamily.trim() || form.formAudioTask.trim()),
+  );
   const [benchmarkSuite, setBenchmarkSuite] =
     useState<BenchmarkSuiteResult | null>(null);
   const [idCopied, setIdCopied] = useState(false);
@@ -360,6 +490,31 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
 
   const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
   const isRustingStrata = form.formBackend === "rustingstrata";
+  const isAudioCpp = form.formBackend === "audio.cpp";
+  const isAudioModel =
+    isAudioCpp ||
+    form.formBackend === "whisper.cpp" ||
+    form.formBackend === "sherpa-onnx" ||
+    model.task === "tts" ||
+    model.task === "stt" ||
+    model.task === "audio";
+  const effectiveAudioFamily =
+    form.formAudioFamily.trim() || model.detectedAudioFamily || null;
+  const effectiveAudioTask =
+    form.formAudioTask.trim() ||
+    model.detectedAudioTask ||
+    (model.task === "stt" ? "asr" : "tts");
+  const audioContract = resolveAudioTestContract(
+    { ...model, backendId: form.formBackend },
+    effectiveAudioFamily,
+    effectiveAudioTask,
+    null,
+  );
+  const canTestAudio = audioContract.mode !== "unsupported";
+  const audioPresetVoices = getPresetVoicesForModel(
+    effectiveAudioFamily,
+    model.detectedAudioVariant,
+  );
   const rustingStrataArchCompat = isRustingStrata
     ? isRustingStrataSupportedArch(model.ggufMeta?.architecture)
     : null;
@@ -446,7 +601,40 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
           model.rustingstrata?.arena,
       ),
     );
-  }, [model.id, model.extraArgs, model.customCmd, model.rustingstrata]);
+    setAudioDefaultsOpen(
+      Boolean(
+        model.audiocpp?.voiceId ||
+          model.audiocpp?.instruct ||
+          model.audiocpp?.language ||
+          model.audiocpp?.voiceRef ||
+          model.audiocpp?.referenceText ||
+          model.audiocpp?.threads != null,
+      ),
+    );
+    setAudioFamilyOverrideOpen(
+      Boolean(
+        model.audiocpp?.family ||
+          model.audiocpp?.audioTask ||
+          !model.detectedAudioFamily,
+      ),
+    );
+  }, [
+    model.id,
+    model.extraArgs,
+    model.customCmd,
+    model.rustingstrata,
+    model.audiocpp,
+    model.detectedAudioFamily,
+  ]);
+
+  // Keep detailTab valid when switching between LLM and audio models
+  useEffect(() => {
+    if (isAudioModel && detailTab === "benchmark") {
+      onChangeDetailTab("config");
+    } else if (!canTestAudio && detailTab === "audio-test") {
+      onChangeDetailTab("config");
+    }
+  }, [isAudioModel, canTestAudio, detailTab, onChangeDetailTab]);
 
   useEffect(() => {
     if (cacheConflict || llamaOnlyFlagsInStrata) {
@@ -475,6 +663,15 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
     form.formStrataArena,
   ].filter(Boolean).length;
 
+  const audioDefaultsActiveCount = [
+    form.formAudioVoiceId.trim() !== "",
+    form.formAudioInstruct.trim() !== "",
+    form.formAudioLanguage.trim() !== "",
+    form.formAudioVoiceRef.trim() !== "",
+    form.formAudioReferenceText.trim() !== "",
+    form.formAudioThreads.trim() !== "",
+  ].filter(Boolean).length;
+
   const hasAnyOverride = Boolean(
     form.formVariant ||
       form.slots ||
@@ -488,7 +685,12 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       form.formExtraArgs.trim() !== "" ||
       form.formCustomCmd.trim() !== "" ||
       (isRustingStrata &&
-        (form.formStrataGpuBackend || strataTuningActiveCount > 0)),
+        (form.formStrataGpuBackend || strataTuningActiveCount > 0)) ||
+      (isAudioCpp &&
+        (form.formAudioFamily.trim() !== "" ||
+          form.formAudioTask.trim() !== "" ||
+          form.formAudioComputeBackend !== "" ||
+          audioDefaultsActiveCount > 0)),
   );
 
   const cliOverrideCount = [
@@ -612,14 +814,33 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       formStrataMtpDrafts: "",
       formStrataPleRows: "",
       formStrataArena: false,
+      formAudioFamily: "",
+      formAudioTask: "",
+      formAudioComputeBackend: "",
+      formAudioVoiceId: "",
+      formAudioInstruct: "",
+      formAudioLanguage: "",
+      formAudioVoiceRef: "",
+      formAudioReferenceText: "",
+      formAudioThreads: "",
     });
   };
 
   const specItems: string[] = [
     model.task === "vision"
       ? "Chat · Vision"
-      : model.task.charAt(0).toUpperCase() + model.task.slice(1),
+      : model.task === "tts"
+        ? "Audio · TTS"
+        : model.task === "stt"
+          ? "Audio · STT"
+          : model.task.charAt(0).toUpperCase() + model.task.slice(1),
   ];
+  if (model.detectedAudioFamily) {
+    specItems.push(model.detectedAudioFamily);
+  }
+  if (model.detectedAudioVariant) {
+    specItems.push(model.detectedAudioVariant);
+  }
   if (model.quantization) specItems.push(model.quantization);
   if (selectedArch) {
     if (selectedArch.kindLabel) specItems.push(selectedArch.kindLabel);
@@ -774,6 +995,28 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 </button>
               )}
 
+            {canTestAudio && model.routable && (
+              <button
+                type="button"
+                onClick={() => onChangeDetailTab("audio-test")}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#261e12] hover:bg-[#332716] border border-[#f5a623]/35 text-xs font-medium text-[#f5b038] transition-colors cursor-pointer"
+                title={
+                  audioContract.mode === "stt"
+                    ? "Test transcription with this model"
+                    : "Synthesize and preview speech with this model"
+                }
+              >
+                {audioContract.mode === "stt" ? (
+                  <Mic className="w-3.5 h-3.5" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {audioContract.mode === "stt" ? "Test Audio" : "Test Speech"}
+                </span>
+              </button>
+            )}
+
             <div className="h-5 w-px bg-[#1f2838] mx-0.5 hidden sm:block" />
 
             <button
@@ -835,12 +1078,29 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
           <div className="flex items-center justify-between gap-4 border-b border-[#1c2332] mt-5">
             <div className="flex items-center gap-5">
               {(
-                [
-                  { id: "config", label: "Configuration" },
-                  { id: "benchmark", label: "Benchmark" },
-                  { id: "details", label: "Files & Info" },
-                  { id: "yaml", label: "Model YAML" },
-                ] as { id: DetailTab; label: string }[]
+                (isAudioModel
+                  ? [
+                      { id: "config", label: "Configuration" },
+                      ...(canTestAudio
+                        ? [
+                            {
+                              id: "audio-test" as DetailTab,
+                              label:
+                                audioContract.mode === "stt"
+                                  ? "Test Audio"
+                                  : "Test Speech",
+                            },
+                          ]
+                        : []),
+                      { id: "details", label: "Files & Info" },
+                      { id: "yaml", label: "Model YAML" },
+                    ]
+                  : [
+                      { id: "config", label: "Configuration" },
+                      { id: "benchmark", label: "Benchmark" },
+                      { id: "details", label: "Files & Info" },
+                      { id: "yaml", label: "Model YAML" },
+                    ]) as { id: DetailTab; label: string }[]
               ).map((tab) => (
                 <button
                   key={tab.id}
@@ -1237,6 +1497,106 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                       </div>
                     </>
                   )}
+
+                  {isAudioCpp && !form.formCustomCmd.trim() && (
+                    <>
+                      <div>
+                        <label className="block text-xs text-[#8b95aa] mb-1.5">
+                          Compute Backend
+                        </label>
+                        <Select
+                          value={form.formAudioComputeBackend}
+                          onChange={(val) =>
+                            patch({
+                              formAudioComputeBackend:
+                                val as "" | AudioCppComputeBackend,
+                            })
+                          }
+                          options={[
+                            { value: "", label: "Auto (from variant)" },
+                            { value: "cuda", label: "CUDA (--backend cuda)" },
+                            {
+                              value: "vulkan",
+                              label: "Vulkan (--backend vulkan)",
+                            },
+                            { value: "cpu", label: "CPU (--backend cpu)" },
+                            {
+                              value: "cpu-optimized",
+                              label: "CPU · Optimized x86 (optimized_v1)",
+                            },
+                          ]}
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex items-center justify-between mb-1.5">
+                          <label className="block text-xs text-[#8b95aa]">
+                            Model Family &amp; Task
+                          </label>
+                          {model.detectedAudioFamily && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAudioFamilyOverrideOpen((v) => !v)
+                              }
+                              className="text-[11px] text-[#7c879c] hover:text-[#f5b038] cursor-pointer transition-colors"
+                            >
+                              {audioFamilyOverrideOpen ? "Done" : "Override"}
+                            </button>
+                          )}
+                        </div>
+                        {!audioFamilyOverrideOpen && effectiveAudioFamily ? (
+                          <div className="px-3 py-2 rounded-lg bg-[#111620] border border-[#1e2636] text-xs font-mono text-[#cfd8e8] flex items-center justify-between gap-2">
+                            <span className="truncate">
+                              {effectiveAudioFamily} · {effectiveAudioTask}
+                            </span>
+                            <span className="text-[10px] text-emerald-400 shrink-0">
+                              Auto
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="grid grid-cols-[1fr_92px] gap-2">
+                            <Select
+                              value={form.formAudioFamily}
+                              onChange={(val) =>
+                                patch({ formAudioFamily: val })
+                              }
+                              options={[
+                                ...(model.detectedAudioFamily
+                                  ? [
+                                      {
+                                        value: "",
+                                        label: `Auto · ${model.detectedAudioFamily}`,
+                                      },
+                                    ]
+                                  : [
+                                      {
+                                        value: "",
+                                        label: "Select family…",
+                                      },
+                                    ]),
+                                ...AUDIOCPP_FAMILIES,
+                              ]}
+                            />
+                            <Select
+                              value={form.formAudioTask}
+                              onChange={(val) => patch({ formAudioTask: val })}
+                              options={[
+                                {
+                                  value: "",
+                                  label: `Auto (${model.detectedAudioTask ?? "tts"})`,
+                                },
+                                { value: "tts", label: "tts" },
+                                { value: "asr", label: "asr" },
+                                { value: "clone", label: "clone" },
+                                { value: "design", label: "design" },
+                              ]}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {showMmprojControl && (
@@ -1604,6 +1964,199 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 </div>
               )}
 
+              {/* Section 2.5b: audio.cpp Voice & Generation Defaults (Collapsed when default) */}
+              {isAudioCpp && !form.formCustomCmd.trim() && (
+                <div className="rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={audioDefaultsOpen}
+                    onClick={() => setAudioDefaultsOpen((v) => !v)}
+                    className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[#131a27] transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#7c879c] shrink-0" />
+                      <span className="text-xs font-medium text-[#dce4f2]">
+                        Voice &amp; generation defaults
+                      </span>
+                      <span className="text-[11px] text-[#687389] truncate">
+                        Default speaker, style instruction, language &amp;
+                        threads
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {audioDefaultsActiveCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-mono text-[#f5b038]">
+                          {audioDefaultsActiveCount} active
+                        </span>
+                      )}
+                      <ChevronRight
+                        className={`w-4 h-4 text-[#7c879c] transition-transform ${
+                          audioDefaultsOpen ? "rotate-90 text-[#f5b038]" : ""
+                        }`}
+                      />
+                    </div>
+                  </button>
+
+                  {audioDefaultsOpen && (
+                    <div className="px-4 pb-4 pt-3 border-t border-[#1c2332] space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        {(audioContract.supportsVoiceId ||
+                          form.formAudioVoiceId.trim() !== "") && (
+                          <div>
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              Default Voice / Speaker (--voice-id)
+                            </label>
+                            {audioPresetVoices.length > 0 ? (
+                              <Select
+                                value={form.formAudioVoiceId}
+                                onChange={(val) =>
+                                  patch({ formAudioVoiceId: val })
+                                }
+                                options={[
+                                  { value: "", label: "Model default" },
+                                  ...audioPresetVoices,
+                                  ...(form.formAudioVoiceId &&
+                                  !audioPresetVoices.some(
+                                    (v) => v.value === form.formAudioVoiceId,
+                                  )
+                                    ? [
+                                        {
+                                          value: form.formAudioVoiceId,
+                                          label: form.formAudioVoiceId,
+                                        },
+                                      ]
+                                    : []),
+                                ]}
+                              />
+                            ) : (
+                              <input
+                                value={form.formAudioVoiceId}
+                                onChange={(e) =>
+                                  patch({ formAudioVoiceId: e.target.value })
+                                }
+                                placeholder="Optional default speaker ID"
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            )}
+                            <p className="text-[11px] text-[#6e798f] mt-1">
+                              Fallback when API requests omit{" "}
+                              <span className="font-mono text-[#9aa4b8]">
+                                voice
+                              </span>
+                              .
+                            </p>
+                          </div>
+                        )}
+
+                        {(audioContract.supportsLanguage ||
+                          form.formAudioLanguage.trim() !== "") && (
+                          <div>
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              Default Language (--language)
+                            </label>
+                            <Select
+                              value={form.formAudioLanguage}
+                              onChange={(val) =>
+                                patch({ formAudioLanguage: val })
+                              }
+                              options={audioContract.languages}
+                            />
+                          </div>
+                        )}
+
+                        {(audioContract.supportsInstruct ||
+                          form.formAudioInstruct.trim() !== "") && (
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              Default Style Instruction (--instruct)
+                            </label>
+                            <input
+                              value={form.formAudioInstruct}
+                              onChange={(e) =>
+                                patch({ formAudioInstruct: e.target.value })
+                              }
+                              placeholder="e.g. Speak warmly and clearly"
+                              className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                            />
+                          </div>
+                        )}
+
+                        {(audioContract.supportsVoiceRef ||
+                          form.formAudioVoiceRef.trim() !== "") && (
+                          <div>
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              Reference Voice WAV (--voice-ref)
+                            </label>
+                            <div className="flex gap-2">
+                              <input
+                                value={form.formAudioVoiceRef}
+                                onChange={(e) =>
+                                  patch({ formAudioVoiceRef: e.target.value })
+                                }
+                                placeholder="Optional WAV for voice cloning"
+                                className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const picked = await openDialog({
+                                    multiple: false,
+                                    filters: [
+                                      { name: "WAV Audio", extensions: ["wav"] },
+                                    ],
+                                  });
+                                  if (typeof picked === "string") {
+                                    patch({ formAudioVoiceRef: picked });
+                                  }
+                                }}
+                                className="px-3 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2636] border border-[#242e40] text-xs text-[#c5cfe0] shrink-0 cursor-pointer"
+                              >
+                                Browse
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <div>
+                          <label className="block text-xs text-[#8b95aa] mb-1.5">
+                            CPU Threads (--threads)
+                          </label>
+                          <input
+                            type="number"
+                            min={1}
+                            max={256}
+                            value={form.formAudioThreads}
+                            onChange={(e) =>
+                              patch({ formAudioThreads: e.target.value })
+                            }
+                            placeholder="Default (4)"
+                            className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                          />
+                        </div>
+
+                        {form.formAudioVoiceRef.trim() && (
+                          <div className="sm:col-span-2">
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              Reference Audio Transcript (--reference-text)
+                            </label>
+                            <input
+                              value={form.formAudioReferenceText}
+                              onChange={(e) =>
+                                patch({
+                                  formAudioReferenceText: e.target.value,
+                                })
+                              }
+                              placeholder="Exact words spoken in the reference WAV"
+                              className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Section 3: CLI & Command Overrides (Collapsed only when empty) */}
               <div className="rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
                 <button
@@ -1693,6 +2246,18 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 )}
               </div>
             </div>
+          )}
+
+          {/* TEST AUDIO TAB */}
+          {detailTab === "audio-test" && canTestAudio && (
+            <ModelAudioTestTab
+              model={model}
+              isRunning={isRunning}
+              effectiveFamily={effectiveAudioFamily}
+              effectiveAudioTask={effectiveAudioTask}
+              onGoToBackends={onGoToBackends}
+              onGoToConfig={() => onChangeDetailTab("config")}
+            />
           )}
 
           {/* BENCHMARK TAB */}

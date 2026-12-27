@@ -159,6 +159,28 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         ],
     },
     BackendSpec {
+        id: "rustingstrata",
+        name: "RustingStrata",
+        category: "llm",
+        subtitle: "Pure-Rust GGUF engine for MoE models exceeding VRAM",
+        repo: "RustingStudio/RustingStrata",
+        license: "RustingStrata-1.0",
+        primary_binary: "rustingstrata.exe",
+        routable: true,
+        runtime_note: Some(
+            "Uses RustingStrata by Vasyl Trefilov. Curated GGUF architectures (Qwen3–4, Gemma 4, DeepSeek, GLM, Flint, etc.).",
+        ),
+        variants: &[VariantSpec {
+            id: "win-x64",
+            label: "Windows x64 (CUDA / Vulkan / HIP)",
+            runtime_kind: "Native",
+            description: "Portable Windows x64 binary with CUDA, Vulkan, HIP, and fast CPU support.",
+            asset_pattern: r"^rustingstrata-windows-x86_64\.exe$",
+            companion_asset_pattern: None,
+            recommended_vendor: None,
+        }],
+    },
+    BackendSpec {
         id: "whisper.cpp",
         name: "whisper.cpp",
         category: "audio",
@@ -585,14 +607,25 @@ pub async fn list_backends(
                         }
                     },
                 )
+            } else if spec.id == "rustingstrata" {
+                let status = crate::llama_swap::inspect_rustingstrata_runtime(state);
+                Some(status.to_variant_runtime_status())
             } else {
                 None
             };
 
-            let cli_caps = if installed && spec.category == "llm" {
+            let cli_caps = if installed && matches!(spec.id, "llama.cpp" | "ik_llama.cpp") {
                 executable_path
                     .as_deref()
                     .and_then(|p| probe_binary_cli_caps(state, p))
+            } else if installed && spec.id == "rustingstrata" {
+                Some(BackendCliCaps {
+                    tuning: 0,
+                    supports_fit: false,
+                    supports_fa_value: false,
+                    supports_kv_quant: true,
+                    supports_mmproj: true,
+                })
             } else {
                 None
             };
@@ -755,11 +788,12 @@ pub async fn install_backend_variant(
         },
     );
 
-    // Extract all archives (.zip, .tar.bz2, .tar.gz) into install_dir with live progress
+    // Extract archives (.zip, .tar.bz2, .tar.gz) or stage direct .exe binaries with live progress
     let extract_app = app.clone();
     let extract_dl_id = dl_id.clone();
     let extract_label = label.clone();
     let extract_install_dir = stage.clone();
+    let primary_binary = spec.primary_binary;
     let token = job.token.clone();
     let extract_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
         let mut completed_before = 0u64;
@@ -769,10 +803,11 @@ pub async fn install_backend_variant(
             if token.is_cancelled() {
                 return Err("Download cancelled".to_string());
             }
-            extract_archive_with_progress(
+            stage_downloaded_asset(
                 &token,
                 archive_path,
                 &extract_install_dir,
+                primary_binary,
                 |done, total| {
                     let scaled = if total > 0 && archive_size > 0 {
                         ((done as u128 * archive_size as u128) / total as u128) as u64
@@ -864,6 +899,35 @@ pub async fn install_backend_variant(
     );
 
     Ok(record)
+}
+
+fn stage_downloaded_asset<F>(
+    token: &CancellationToken,
+    asset_path: &Path,
+    dest_dir: &Path,
+    primary_binary: &str,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64),
+{
+    let lower = asset_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if lower.ends_with(".exe") {
+        if token.is_cancelled() {
+            return Err("Download cancelled".to_string());
+        }
+        let total_bytes = fs::metadata(asset_path).map(|m| m.len()).unwrap_or(0);
+        on_progress(0, total_bytes);
+        let target = dest_dir.join(primary_binary);
+        fs::copy(asset_path, &target)
+            .map_err(|e| format_fs_io_error("Failed to stage executable", &target, &e))?;
+        on_progress(total_bytes, total_bytes);
+        return Ok(());
+    }
+    extract_archive_with_progress(token, asset_path, dest_dir, on_progress)
 }
 
 pub fn uninstall_backend_variant(
@@ -1116,14 +1180,17 @@ pub fn probe_binary_cli_caps(state: &AppState, executable_path: &str) -> Option<
 }
 
 /// Find directories of Tonic-installed CUDA backends matching a CUDA major version
-/// (e.g. `"13"` matches `cuda-13`, `cuda-13.5`, etc.) so companion CUDA DLLs such as
-/// `cublasLt64_13.dll` can be shared with backends like Sherpa-ONNX.
-pub fn find_installed_cuda_runtime_dirs(state: &AppState, cuda_major: &str) -> Vec<PathBuf> {
+/// along with their backend ID (e.g. `"whisper.cpp"`, `"llama.cpp"`), so companion
+/// CUDA DLLs (`cublasLt64_*.dll`, `nvrtc64_*.dll`) can be shared across backends.
+pub fn find_installed_cuda_runtime_dirs_with_labels(
+    state: &AppState,
+    cuda_major: &str,
+) -> Vec<(String, PathBuf)> {
     let Ok(installed) = state.installed_backends.lock() else {
         return Vec::new();
     };
     let prefix = format!("cuda-{}", cuda_major);
-    let mut dirs = Vec::new();
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
     for rec in installed.values() {
         let lower_var = rec.variant_id.to_ascii_lowercase();
         let matches_major = lower_var == prefix
@@ -1133,16 +1200,26 @@ pub fn find_installed_cuda_runtime_dirs(state: &AppState, cuda_major: &str) -> V
             continue;
         }
         if let Some(parent) = Path::new(&rec.executable_path).parent() {
-            if parent.is_dir() && !dirs.iter().any(|d| d == parent) {
-                dirs.push(parent.to_path_buf());
+            if parent.is_dir() && !dirs.iter().any(|(_, d)| d == parent) {
+                dirs.push((rec.backend_id.clone(), parent.to_path_buf()));
             }
         }
         let install_dir = PathBuf::from(&rec.install_dir);
-        if install_dir.is_dir() && !dirs.iter().any(|d| d == &install_dir) {
-            dirs.push(install_dir);
+        if install_dir.is_dir() && !dirs.iter().any(|(_, d)| d == &install_dir) {
+            dirs.push((rec.backend_id.clone(), install_dir));
         }
     }
     dirs
+}
+
+/// Find directories of Tonic-installed CUDA backends matching a CUDA major version
+/// (e.g. `"13"` matches `cuda-13`, `cuda-13.5`, etc.) so companion CUDA DLLs such as
+/// `cublasLt64_13.dll` can be shared with backends like Sherpa-ONNX.
+pub fn find_installed_cuda_runtime_dirs(state: &AppState, cuda_major: &str) -> Vec<PathBuf> {
+    find_installed_cuda_runtime_dirs_with_labels(state, cuda_major)
+        .into_iter()
+        .map(|(_, dir)| dir)
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1382,6 +1459,76 @@ mod tests {
         assert!(re.is_match("whisper-bin-x64.zip"));
         assert!(!re.is_match("whisper-bin-Win32.zip"));
         assert!(!re.is_match("whisper-blas-bin-x64.zip"));
+    }
+
+    #[test]
+    fn rustingstrata_variant_matches_windows_x64_exe_and_stages_directly() {
+        let spec = BACKEND_CATALOG
+            .iter()
+            .find(|b| b.id == "rustingstrata")
+            .expect("rustingstrata backend spec");
+        assert!(spec.routable);
+        assert_eq!(spec.category, "llm");
+        assert_eq!(spec.primary_binary, "rustingstrata.exe");
+
+        let win = spec
+            .variants
+            .iter()
+            .find(|v| v.id == "win-x64")
+            .expect("rustingstrata win-x64 variant");
+        let re = Regex::new(win.asset_pattern).expect("valid regex");
+        assert!(re.is_match("rustingstrata-windows-x86_64.exe"));
+        assert!(!re.is_match("rustingstrata-linux-x86_64"));
+        assert!(!re.is_match("rustingstrata-windows-arm64.exe"));
+        assert!(!re.is_match("rustingstrata-windows-x86_64.exe.sha256"));
+        assert!(win.companion_asset_pattern.is_none());
+
+        let base = std::env::temp_dir().join(format!(
+            "tonic-strata-stage-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let src_dir = base.join("dl");
+        let stage_dir = base.join("stage");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        let payload = b"MZ-stub-rustingstrata-binary";
+        let exe_src = src_dir.join("rustingstrata-windows-x86_64.exe");
+        fs::write(&exe_src, payload).unwrap();
+
+        let mut events = Vec::new();
+        stage_downloaded_asset(
+            &CancellationToken::new(),
+            &exe_src,
+            &stage_dir,
+            spec.primary_binary,
+            |done, total| events.push((done, total)),
+        )
+        .unwrap();
+
+        let staged = find_binary_in_dir(&stage_dir, spec.primary_binary)
+            .expect("staged rustingstrata.exe should be discoverable");
+        assert_eq!(fs::read(&staged).unwrap(), payload);
+        assert_eq!(events.first().unwrap().0, 0);
+        assert_eq!(
+            *events.last().unwrap(),
+            (payload.len() as u64, payload.len() as u64)
+        );
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let err = stage_downloaded_asset(
+            &cancelled,
+            &exe_src,
+            &stage_dir,
+            spec.primary_binary,
+            |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.contains("cancelled"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

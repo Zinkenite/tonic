@@ -9,9 +9,9 @@ Tonic separates **inference runtimes** (`src-tauri/src/backends.rs`) from **mode
 - `id`, `category` (`router` | `llm` | `audio` | `image`), `repo` (`owner/repo`), `primary_binary`, `routable`, optional `runtime_note`, and `variants`.
 - Each `VariantSpec` supplies a regex `asset_pattern` and an optional `companion_asset_pattern` (used to auto-download `cudart` DLL archives alongside CUDA builds for `llama.cpp`, `ik_llama.cpp`, and `stable-diffusion.cpp`).
 - **Release selection:** `fetch_repo_release` fetches the 10 most recent GitHub releases and picks the newest release containing at least one asset matching any configured variant regex (falling back to the first release with `"win"` in an asset name).
-- **Archive formats:** `extract_archive_with_progress` in `archives.rs` supports `.zip`, `.tar.bz2`/`.tbz2`, and `.tar.gz`/`.tgz`.
+- **Archive formats & direct executables:** `extract_archive_with_progress` in `archives.rs` supports `.zip`, `.tar.bz2`/`.tbz2`, and `.tar.gz`/`.tgz`. `stage_downloaded_asset` in `backends.rs` also stages direct `.exe` release assets (such as `rustingstrata-windows-x86_64.exe`) as `spec.primary_binary`.
 - **Routable vs. non-routable backends:**
-  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `whisper.cpp`, `sherpa-onnx`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
+  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `rustingstrata`, `whisper.cpp`, `sherpa-onnx`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
   - `routable: false` (`llama-swap` itself, or any future library/CLI runtime) means models assigned to that backend are **not** emitted into `llama-swap-config.yaml` unless the user sets a per-model `customCmd` or switches the model to a `CustomBackend`.
 
 ### Variant selection

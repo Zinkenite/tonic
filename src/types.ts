@@ -1,7 +1,18 @@
 export type ConcurrencyMode = "single" | "byTask" | "concurrent";
 export type ModelConcurrency = "auto" | "coexist" | "exclusive";
 export type GpuFitMode = "auto" | "off";
-export type KvCachePreset = "q8_0" | "q4_0";
+export type KvCachePreset = "q8_0" | "q4_0" | "q2";
+export type RustingStrataGpuBackend = "cuda" | "vulkan" | "hip";
+export type RustingStrataPleRows = "auto" | "ram" | "disk";
+
+export interface RustingStrataOptions {
+  gpuBackend?: RustingStrataGpuBackend | null;
+  kvHost?: boolean | null;
+  vramMarginMb?: number | null;
+  mtpDrafts?: number | null;
+  pleRows?: RustingStrataPleRows | null;
+  arena?: boolean | null;
+}
 
 export interface BackendCliCaps {
   tuning?: number;
@@ -144,6 +155,7 @@ export interface LocalModel {
   gpuFitMode: GpuFitMode;
   kvCachePreset: KvCachePreset | null;
   mmprojPath: string | null;
+  rustingstrata?: RustingStrataOptions | null;
   detectedMmprojPath: string | null;
   detectedMmprojSizeBytes: number;
   availableMmprojFiles: MmprojCandidate[];
@@ -169,6 +181,7 @@ export interface ModelOverride {
   gpuFitMode?: GpuFitMode | null;
   kvCachePreset?: KvCachePreset | null;
   mmprojPath?: string | null;
+  rustingstrata?: RustingStrataOptions | null;
   extraArgs: string;
   ttlSecs: number | null;
   customCmd: string | null;

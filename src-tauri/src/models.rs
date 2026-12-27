@@ -37,6 +37,8 @@ pub struct LocalModel {
     pub gpu_fit_mode: String,
     pub kv_cache_preset: Option<String>,
     pub mmproj_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustingstrata: Option<crate::state::RustingStrataOptions>,
     pub detected_mmproj_path: Option<String>,
     pub detected_mmproj_size_bytes: u64,
     pub available_mmproj_files: Vec<MmprojCandidate>,

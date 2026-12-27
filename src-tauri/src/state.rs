@@ -90,6 +90,68 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RustingStrataOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_host: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_margin_mb: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_drafts: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_rows: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arena: Option<bool>,
+}
+
+impl RustingStrataOptions {
+    pub fn normalized(&self) -> Option<Self> {
+        let gpu_backend = self.gpu_backend.as_deref().and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "cuda" => Some("cuda".to_string()),
+                "vulkan" => Some("vulkan".to_string()),
+                "hip" => Some("hip".to_string()),
+                _ => None,
+            }
+        });
+        let kv_host = self.kv_host.filter(|&v| v);
+        let vram_margin_mb = self.vram_margin_mb;
+        let mtp_drafts = self.mtp_drafts.filter(|&n| n <= 8);
+        let ple_rows =
+            self.ple_rows
+                .as_deref()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "auto" => Some("auto".to_string()),
+                    "ram" => Some("ram".to_string()),
+                    "disk" => Some("disk".to_string()),
+                    _ => None,
+                });
+        let arena = self.arena.filter(|&v| v);
+
+        if gpu_backend.is_none()
+            && kv_host.is_none()
+            && vram_margin_mb.is_none()
+            && mtp_drafts.is_none()
+            && ple_rows.is_none()
+            && arena.is_none()
+        {
+            None
+        } else {
+            Some(Self {
+                gpu_backend,
+                kv_host,
+                vram_margin_mb,
+                mtp_drafts,
+                ple_rows,
+                arena,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOverride {
@@ -114,6 +176,8 @@ pub struct ModelOverride {
     pub kv_cache_preset: Option<String>,
     #[serde(default)]
     pub mmproj_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rustingstrata: Option<RustingStrataOptions>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

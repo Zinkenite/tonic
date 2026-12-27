@@ -22,6 +22,7 @@ import { Select } from "./Select";
 import { DiscoverModelDetail } from "./models/DiscoverModelDetail";
 import {
   buildFormFromModel,
+  buildRustingStrataOptionsFromForm,
   computeGpuLayersAndFit,
   isModelFormDirty,
   LocalModelDetail,
@@ -81,7 +82,6 @@ const EMPTY_FORM: LocalModelFormState = {
   formBackend: "llama.cpp",
   formVariant: "",
   slots: "",
-  profile: "chat",
   formCtx: "",
   formGpuOffloadMode: "auto-fit",
   formGpuLayers: "",
@@ -92,6 +92,12 @@ const EMPTY_FORM: LocalModelFormState = {
   formPreloadOnStart: false,
   formExtraArgs: "",
   formCustomCmd: "",
+  formStrataGpuBackend: "",
+  formStrataKvHost: false,
+  formStrataVramMarginMb: "",
+  formStrataMtpDrafts: "",
+  formStrataPleRows: "",
+  formStrataArena: false,
 };
 
 export const ModelsView: React.FC<ModelsViewProps> = ({
@@ -550,6 +556,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
         kvCachePreset:
           supportsLlmFlags && form.formKvCache ? form.formKvCache : null,
         mmprojPath: mmprojOverride,
+        rustingstrata: buildRustingStrataOptionsFromForm(form),
         extraArgs: form.formExtraArgs,
         ttlSecs:
           form.formTtl.trim() !== ""
@@ -579,6 +586,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       gpuFitMode: m.gpuFitMode,
       kvCachePreset: m.kvCachePreset,
       mmprojPath: m.mmprojPath,
+      rustingstrata: m.rustingstrata ?? null,
       extraArgs: m.extraArgs,
       ttlSecs: m.ttlSecs,
       customCmd: m.customCmd,

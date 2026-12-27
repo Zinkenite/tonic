@@ -33,9 +33,10 @@ export const api = {
     invoke<BackendsPayload>("list_backends", { forceRefresh, localOnly }),
   advisorTrial: (trial: {
     id: string;
+    backend?: string;
     variant: string;
     ctx: number;
-    cache: "f16" | "q8_0" | "q4_0";
+    cache: "f16" | "q8_0" | "q4_0" | "q2";
     benchmark: boolean;
     threads?: number;
     flash?: boolean;
@@ -43,6 +44,15 @@ export const api = {
     cpuExperts?: number;
     gpuLayers?: number;
     depth?: number;
+    promptTokens?: number;
+    genTokens?: number;
+    reps?: number;
+    gpuBackend?: string;
+    kvHost?: boolean;
+    vramMarginMb?: number;
+    mtpDrafts?: number;
+    pleRows?: string;
+    arena?: boolean;
   }) => invoke<string>("advisor_trial", { trial }),
   advisorCancelTrial: () => invoke<void>("advisor_cancel_trial"),
   probeBackend: (backendId: string, variantId: string) => invoke<string>("probe_backend", { backendId, variantId }),

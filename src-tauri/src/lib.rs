@@ -105,6 +105,13 @@ async fn probe_backend(
             output.status
         ));
     }
+    if backend_id == "rustingstrata" {
+        let rt = llama_swap::inspect_rustingstrata_runtime(&state);
+        return Ok(format!(
+            "RustingStrata launched successfully. {}",
+            rt.probe_summary()
+        ));
+    }
     Ok(format!(
         "{backend_id} ({variant_id}) launched successfully. Model loading was not tested."
     ))

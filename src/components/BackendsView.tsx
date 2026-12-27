@@ -521,28 +521,30 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
               )}
             </div>
 
-            <div className="flex items-center flex-wrap gap-1.5">
-              {orderedVariants.map((v) => {
-                const isActive = v.id === active.id;
-                return (
-                  <button
-                    key={v.id}
-                    type="button"
-                    onClick={() => selectVariant(v.id)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
-                      isActive
-                        ? "bg-[#1e293d] text-[#f3f6fb] border-[#394d70]"
-                        : "bg-[#0e131c] text-[#7f8ca4] border-[#1c2434] hover:text-[#d5deed] hover:border-[#2a364d]"
-                    }`}
-                  >
-                    {v.installed && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                    )}
-                    <span>{v.label}</span>
-                  </button>
-                );
-              })}
-            </div>
+            {orderedVariants.length > 1 && (
+              <div className="flex items-center flex-wrap gap-1.5">
+                {orderedVariants.map((v) => {
+                  const isActive = v.id === active.id;
+                  return (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => selectVariant(v.id)}
+                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer ${
+                        isActive
+                          ? "bg-[#1e293d] text-[#f3f6fb] border-[#394d70]"
+                          : "bg-[#0e131c] text-[#7f8ca4] border-[#1c2434] hover:text-[#d5deed] hover:border-[#2a364d]"
+                      }`}
+                    >
+                      {v.installed && (
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                      )}
+                      <span>{v.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -634,35 +636,37 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
             {installedSummaryBadge()}
           </div>
 
-          {/* Variant Selector Pills */}
-          <div className="flex items-center flex-wrap gap-1.5">
-            {orderedVariants.map((v) => {
-              const isSelected = v.id === active.id;
-              const vDl = downloads[`backend:${card.id}:${v.id}`];
-              const vBusy =
-                vDl &&
-                (vDl.status === "downloading" || vDl.status === "extracting");
-              return (
-                <button
-                  key={v.id}
-                  type="button"
-                  onClick={() => selectVariant(v.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
-                    isSelected
-                      ? "bg-[#1d273b] text-[#f3f6fb] border-[#384c70] shadow-xs"
-                      : "bg-[#0e131c] text-[#7e8ba3] border-[#1b2332] hover:text-[#d5deed] hover:border-[#2a364d]"
-                  }`}
-                >
-                  {vBusy ? (
-                    <span className="w-1.5 h-1.5 rounded-full bg-[#f5a623] animate-pulse" />
-                  ) : v.installed ? (
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                  ) : null}
-                  <span>{v.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          {/* Variant Selector Pills (only when multiple variants exist) */}
+          {orderedVariants.length > 1 && (
+            <div className="flex items-center flex-wrap gap-1.5">
+              {orderedVariants.map((v) => {
+                const isSelected = v.id === active.id;
+                const vDl = downloads[`backend:${card.id}:${v.id}`];
+                const vBusy =
+                  vDl &&
+                  (vDl.status === "downloading" || vDl.status === "extracting");
+                return (
+                  <button
+                    key={v.id}
+                    type="button"
+                    onClick={() => selectVariant(v.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                      isSelected
+                        ? "bg-[#1d273b] text-[#f3f6fb] border-[#384c70] shadow-xs"
+                        : "bg-[#0e131c] text-[#7e8ba3] border-[#1b2332] hover:text-[#d5deed] hover:border-[#2a364d]"
+                    }`}
+                  >
+                    {vBusy ? (
+                      <span className="w-1.5 h-1.5 rounded-full bg-[#f5a623] animate-pulse" />
+                    ) : v.installed ? (
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                    ) : null}
+                    <span>{v.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Selected Variant Metadata Chips */}
           <div className="flex items-center flex-wrap gap-1.5">
@@ -722,11 +726,13 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
 
           {active.installed && !active.externalDetected && (
             <div className="flex flex-wrap gap-3 text-xs">
-              {card.routable && <button className="text-[#f5a623] cursor-pointer" onClick={() => onDefault(card.id, preferredVariants[card.id] === active.id ? "" : active.id)}>
-                {preferredVariants[card.id] === active.id ? "Default ? Reset to auto" : "Use as default"}
-              </button>}
+              {card.routable && card.variants.length > 1 && (
+                <button className="text-[#f5a623] cursor-pointer" onClick={() => onDefault(card.id, preferredVariants[card.id] === active.id ? "" : active.id)}>
+                  {preferredVariants[card.id] === active.id ? "Default ? Reset to auto" : "Use as default"}
+                </button>
+              )}
               <button className="cursor-pointer text-[#b8c2d4]" onClick={() => onProbe(card.id, active.id)}>Check executable</button>
-              {card.autoVariant && <span className="text-[#8b95aa]">Auto uses {card.autoVariant}</span>}
+              {card.variants.length > 1 && card.autoVariant && <span className="text-[#8b95aa]">Auto uses {card.autoVariant}</span>}
             </div>
           )}
           {preferredVariants[card.id] && preferredVariants[card.id] !== card.autoVariant && <p className="text-xs text-amber-300">Default {preferredVariants[card.id]} is unavailable. Auto uses {card.autoVariant ?? "no variant"}.</p>}

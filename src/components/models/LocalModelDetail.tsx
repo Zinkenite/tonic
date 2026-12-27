@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Play,
   RotateCcw,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Star,
@@ -23,22 +24,23 @@ import {
   budget,
   estimateModelMemory,
   getEffectiveMmprojInfo,
+  isRustingStrataSupportedArch,
   LLM_FLAG_BACKENDS,
-  placedBytes,
+  rustingStrataDefaultsToNativeCtx,
 } from "../../lib/advisor/memory";
-import { plan } from "../../lib/advisor/plan";
 import {
   assessModelForHardware,
   describeModelArchitecture,
 } from "../../lib/modelAdvisor";
-import { AdvisorTools } from "../AdvisorTools";
 import { Select } from "../Select";
+import { ModelBenchmarkTab } from "./ModelBenchmarkTab";
 import {
   buildBenchmarkCacheKey,
   getDropdownSpeedHints,
   readBenchmarkSuite,
   type BenchmarkSuiteResult,
 } from "../../lib/advisor/benchmark";
+import { useBenchmarkRunner } from "../../lib/advisor/benchmarkRunner";
 import {
   FIT_BADGE_CLASSES,
   GLOBAL_MODE_LABELS,
@@ -56,17 +58,19 @@ import {
   type ModelConcurrency,
   type ModelOverride,
   type RouterStatus,
+  type RustingStrataGpuBackend,
+  type RustingStrataOptions,
+  type RustingStrataPleRows,
   type SystemSnapshot,
 } from "../../types";
 
-export type DetailTab = "config" | "details" | "yaml";
+export type DetailTab = "config" | "benchmark" | "details" | "yaml";
 export type GpuOffloadUiMode = "auto-fit" | "all" | "cpu" | "manual";
 
 export interface LocalModelFormState {
   formBackend: string;
   formVariant: string;
   slots: string;
-  profile: string;
   formCtx: string;
   formGpuOffloadMode: GpuOffloadUiMode;
   formGpuLayers: string;
@@ -77,6 +81,72 @@ export interface LocalModelFormState {
   formPreloadOnStart: boolean;
   formExtraArgs: string;
   formCustomCmd: string;
+  formStrataGpuBackend: "" | RustingStrataGpuBackend;
+  formStrataKvHost: boolean;
+  formStrataVramMarginMb: string;
+  formStrataMtpDrafts: string;
+  formStrataPleRows: "" | RustingStrataPleRows;
+  formStrataArena: boolean;
+}
+
+export function buildRustingStrataOptionsFromForm(
+  form: LocalModelFormState,
+): RustingStrataOptions | null {
+  if (form.formBackend !== "rustingstrata") return null;
+  const gpuBackend =
+    form.formGpuOffloadMode === "cpu" || !form.formStrataGpuBackend
+      ? null
+      : form.formStrataGpuBackend;
+  const kvHost = form.formStrataKvHost ? true : null;
+  const parsedMargin = form.formStrataVramMarginMb.trim()
+    ? Number(form.formStrataVramMarginMb)
+    : null;
+  const vramMarginMb =
+    parsedMargin !== null && Number.isFinite(parsedMargin) && parsedMargin >= 0
+      ? Math.floor(parsedMargin)
+      : null;
+  const parsedMtp = form.formStrataMtpDrafts.trim()
+    ? Number(form.formStrataMtpDrafts)
+    : null;
+  const mtpDrafts =
+    parsedMtp !== null && Number.isInteger(parsedMtp) && parsedMtp >= 0 && parsedMtp <= 8
+      ? parsedMtp
+      : null;
+  const pleRows = form.formStrataPleRows || null;
+  const arena = form.formStrataArena ? true : null;
+
+  if (
+    !gpuBackend &&
+    !kvHost &&
+    vramMarginMb === null &&
+    mtpDrafts === null &&
+    !pleRows &&
+    !arena
+  ) {
+    return null;
+  }
+  return {
+    ...(gpuBackend ? { gpuBackend } : {}),
+    ...(kvHost ? { kvHost } : {}),
+    ...(vramMarginMb !== null ? { vramMarginMb } : {}),
+    ...(mtpDrafts !== null ? { mtpDrafts } : {}),
+    ...(pleRows ? { pleRows } : {}),
+    ...(arena ? { arena } : {}),
+  };
+}
+
+function sameRustingStrataOptions(
+  a: RustingStrataOptions | null | undefined,
+  b: RustingStrataOptions | null | undefined,
+): boolean {
+  return (
+    (a?.gpuBackend ?? null) === (b?.gpuBackend ?? null) &&
+    Boolean(a?.kvHost) === Boolean(b?.kvHost) &&
+    (a?.vramMarginMb ?? null) === (b?.vramMarginMb ?? null) &&
+    (a?.mtpDrafts ?? null) === (b?.mtpDrafts ?? null) &&
+    (a?.pleRows ?? null) === (b?.pleRows ?? null) &&
+    Boolean(a?.arena) === Boolean(b?.arena)
+  );
 }
 
 export function deriveGpuOffloadMode(m: LocalModel): GpuOffloadUiMode {
@@ -96,11 +166,6 @@ export function buildFormFromModel(m: LocalModel): LocalModelFormState {
     formBackend: m.backendId,
     formVariant: m.variantId ?? "",
     slots: m.parallelSlots?.toString() ?? "",
-    profile: /edit|dictat|whispr|s1-mini/i.test(m.id)
-      ? "edit"
-      : /cod(e|ing)/i.test(m.id)
-        ? "code"
-        : "chat",
     formCtx: m.ctxSize ? String(m.ctxSize) : "",
     formGpuOffloadMode: deriveGpuOffloadMode(m),
     formGpuLayers:
@@ -120,6 +185,20 @@ export function buildFormFromModel(m: LocalModel): LocalModelFormState {
     formPreloadOnStart: Boolean(m.preloadOnStart),
     formExtraArgs: m.extraArgs ?? "",
     formCustomCmd: m.customCmd ?? "",
+    formStrataGpuBackend: m.rustingstrata?.gpuBackend ?? "",
+    formStrataKvHost: Boolean(m.rustingstrata?.kvHost),
+    formStrataVramMarginMb:
+      m.rustingstrata?.vramMarginMb !== null &&
+      m.rustingstrata?.vramMarginMb !== undefined
+        ? String(m.rustingstrata.vramMarginMb)
+        : "",
+    formStrataMtpDrafts:
+      m.rustingstrata?.mtpDrafts !== null &&
+      m.rustingstrata?.mtpDrafts !== undefined
+        ? String(m.rustingstrata.mtpDrafts)
+        : "",
+    formStrataPleRows: m.rustingstrata?.pleRows ?? "",
+    formStrataArena: Boolean(m.rustingstrata?.arena),
   };
 }
 
@@ -173,7 +252,11 @@ export function isModelFormDirty(
     form.formConcurrency !== (model.concurrency ?? "auto") ||
     form.formPreloadOnStart !== Boolean(model.preloadOnStart) ||
     form.formExtraArgs !== (model.extraArgs ?? "") ||
-    form.formCustomCmd.trim() !== (model.customCmd ?? "").trim()
+    form.formCustomCmd.trim() !== (model.customCmd ?? "").trim() ||
+    !sameRustingStrataOptions(
+      buildRustingStrataOptionsFromForm(form),
+      model.backendId === "rustingstrata" ? model.rustingstrata : null,
+    )
   );
 }
 
@@ -238,10 +321,22 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const [cliOpen, setCliOpen] = useState(
     Boolean(form.formExtraArgs.trim() || form.formCustomCmd.trim()),
   );
+  const [strataTuningOpen, setStrataTuningOpen] = useState(
+    Boolean(
+      form.formStrataKvHost ||
+        form.formStrataVramMarginMb.trim() ||
+        form.formStrataMtpDrafts ||
+        form.formStrataPleRows ||
+        form.formStrataArena,
+    ),
+  );
   const [benchmarkSuite, setBenchmarkSuite] =
     useState<BenchmarkSuiteResult | null>(null);
   const [idCopied, setIdCopied] = useState(false);
   const [yamlCopied, setYamlCopied] = useState(false);
+  const benchmarkRunner = useBenchmarkRunner();
+  const isBenchmarkRunningThisModel =
+    benchmarkRunner.activeRun?.modelId === model.id;
 
   useEffect(() => {
     setBenchmarkSuite(null);
@@ -264,6 +359,10 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const tensorLayout = model.ggufMeta?.tensors;
 
   const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
+  const isRustingStrata = form.formBackend === "rustingstrata";
+  const rustingStrataArchCompat = isRustingStrata
+    ? isRustingStrataSupportedArch(model.ggufMeta?.architecture)
+    : null;
   const selectedBackendMeta = backends?.catalog.find(
     (c) => c.id === form.formBackend,
   );
@@ -288,37 +387,22 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const blockCount = model.ggufMeta?.blockCount ?? null;
   const variant = selectedVariantMeta?.id ?? "";
   const draftParsedCtx = Number(form.formCtx) || null;
-  const draftModel = {
-    ...model,
-    backendId: form.formBackend,
-    extraArgs: form.formExtraArgs,
-  };
-  const draftMem = estimateModelMemory(draftModel, {
-    ctx: draftParsedCtx,
-    slots: Number(form.slots) || 1,
-    kvPreset: form.formKvCache,
-    mmprojOverride: form.formMmproj,
-  });
-  const quickAdvice = plan(
-    draftModel,
-    system,
-    form.profile,
-    "Balanced",
-    activeVariantCliCaps,
-    variant,
-    form.formMmproj,
-  );
+  const draftStrataOpts = buildRustingStrataOptionsFromForm(form);
   const cpuDraft =
     /(?:^|\s)(?:-dev|--device)[=\s]+none(?:\s|$)/.test(form.formExtraArgs) ||
     form.formGpuOffloadMode === "cpu" ||
     variant.startsWith("cpu") ||
     (form.formGpuOffloadMode === "manual" && form.formGpuLayers === "0");
   const live = budget(system, cpuDraft);
-  const totalVramBytes = live.gpu;
-  const targetCtx = quickAdvice.ctx ?? 8192;
-  const targetSlots = quickAdvice.slots ?? 1;
-  const profileRecommendedKv = quickAdvice.kvPreset ?? "";
-  const tight = quickAdvice.tight ?? false;
+  const defaultBenchCtx = isRustingStrata
+    ? rustingStrataDefaultsToNativeCtx(model.ggufMeta?.architecture)
+      ? nativeCtx
+        ? Math.min(nativeCtx, 8192)
+        : 8192
+      : 4096
+    : nativeCtx
+      ? Math.min(nativeCtx, 8192)
+      : 8192;
   const draftExceedsNativeCtx =
     nativeCtx !== null && draftParsedCtx !== null && draftParsedCtx > nativeCtx;
 
@@ -331,12 +415,15 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       (form.formMmproj !== "__auto__" && form.formMmproj !== "__disabled__"));
   const effectiveMmproj = getEffectiveMmprojInfo(model, form.formMmproj);
 
-  const duplicateFlags =
-    /(?:^|\s)(?:-fit|--n-gpu-layers|-np|--parallel|-c|--ctx-size|-ngl|--gpu-layers|--fit|-fa|--flash-attn|-ctk|--cache-type-k|-ctv|--cache-type-v|--mmproj)(?:=|\s|$)/.test(
+  const llamaOnlyFlagsInStrata =
+    isRustingStrata &&
+    !form.formCustomCmd.trim() &&
+    /(?:^|\s)(?:-fa|--flash-attn|-ctk|--cache-type-k|-ctv|--cache-type-v|-ngl|--gpu-layers|--n-gpu-layers|--n-cpu-moe|-fit|--fit|-c|--ctx-size|-np)(?:=|\s|$)/.test(
       form.formExtraArgs,
     );
   const cacheConflict =
     supportsLlmFlags &&
+    !isRustingStrata &&
     !form.formCustomCmd.trim() &&
     Boolean(form.formKvCache) &&
     /(?:^|\s)(?:-fa|--flash-attn)(?:=|\s+)off(?:\s|$)/.test(form.formExtraArgs);
@@ -350,13 +437,22 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   // Auto-open CLI Overrides when switching to a model that has CLI overrides set
   useEffect(() => {
     setCliOpen(Boolean(model.extraArgs?.trim() || model.customCmd?.trim()));
-  }, [model.id, model.extraArgs, model.customCmd]);
+    setStrataTuningOpen(
+      Boolean(
+        model.rustingstrata?.kvHost ||
+          model.rustingstrata?.vramMarginMb != null ||
+          model.rustingstrata?.mtpDrafts != null ||
+          model.rustingstrata?.pleRows ||
+          model.rustingstrata?.arena,
+      ),
+    );
+  }, [model.id, model.extraArgs, model.customCmd, model.rustingstrata]);
 
   useEffect(() => {
-    if (cacheConflict || duplicateFlags) {
+    if (cacheConflict || llamaOnlyFlagsInStrata) {
       setCliOpen(true);
     }
-  }, [cacheConflict, duplicateFlags]);
+  }, [cacheConflict, llamaOnlyFlagsInStrata]);
 
   const preloadConflicts = form.formPreloadOnStart
     ? localModels.filter((other) => {
@@ -371,6 +467,14 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       })
     : [];
 
+  const strataTuningActiveCount = [
+    form.formStrataKvHost,
+    form.formStrataVramMarginMb.trim() !== "",
+    form.formStrataMtpDrafts !== "",
+    form.formStrataPleRows !== "",
+    form.formStrataArena,
+  ].filter(Boolean).length;
+
   const hasAnyOverride = Boolean(
     form.formVariant ||
       form.slots ||
@@ -382,7 +486,9 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       form.formConcurrency !== "auto" ||
       form.formPreloadOnStart ||
       form.formExtraArgs.trim() !== "" ||
-      form.formCustomCmd.trim() !== "",
+      form.formCustomCmd.trim() !== "" ||
+      (isRustingStrata &&
+        (form.formStrataGpuBackend || strataTuningActiveCount > 0)),
   );
 
   const cliOverrideCount = [
@@ -456,16 +562,18 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const activeBenchmark =
     LLM_FLAG_BACKENDS.has(form.formBackend) && !form.formCustomCmd.trim()
       ? (benchmarkSuite ??
-        (form.formBackend === "llama.cpp" && variant
+        ((form.formBackend === "llama.cpp" ||
+          form.formBackend === "rustingstrata") &&
+        variant
           ? readBenchmarkSuite(
               buildBenchmarkCacheKey({
-                ctx: draftParsedCtx ?? quickAdvice.ctx,
+                ctx: draftParsedCtx ?? defaultBenchCtx,
                 filePath: model.filePath,
                 sizeBytes: model.sizeBytes,
                 variant,
                 version: selectedVariantMeta?.installedVersion ?? "",
                 cpuName: system?.cpuName,
-                gpuName: quickAdvice.hw.device?.name,
+                gpuName: live.device?.name,
                 threads: system?.physicalCores ?? 0,
               }),
             )
@@ -498,6 +606,12 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       formPreloadOnStart: false,
       formExtraArgs: "",
       formCustomCmd: "",
+      formStrataGpuBackend: "",
+      formStrataKvHost: false,
+      formStrataVramMarginMb: "",
+      formStrataMtpDrafts: "",
+      formStrataPleRows: "",
+      formStrataArena: false,
     });
   };
 
@@ -723,6 +837,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
               {(
                 [
                   { id: "config", label: "Configuration" },
+                  { id: "benchmark", label: "Benchmark" },
                   { id: "details", label: "Files & Info" },
                   { id: "yaml", label: "Model YAML" },
                 ] as { id: DetailTab; label: string }[]
@@ -744,6 +859,19 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                       title="Unsaved changes"
                     />
                   )}
+                  {tab.id === "benchmark" && isBenchmarkRunningThisModel && (
+                    <span
+                      className="w-1.5 h-1.5 rounded-full bg-[#f5a623] animate-pulse"
+                      title="Benchmark running"
+                    />
+                  )}
+                  {tab.id === "benchmark" &&
+                    !isBenchmarkRunningThisModel &&
+                    activeBenchmark && (
+                      <span className="px-1.5 py-0.2 rounded bg-[#161e2b] border border-[#243045] text-[10px] font-mono text-[#9aa4b8]">
+                        {activeBenchmark.bestDecode.toFixed(1)} t/s
+                      </span>
+                    )}
                 </button>
               ))}
             </div>
@@ -765,210 +893,52 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
           {detailTab === "config" && (
             <div className="mt-5 space-y-6">
               {/* Backend / Variant Advisory Banners */}
-              {effectiveBackendNote && (
-                <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/8 border border-amber-500/25 text-xs text-amber-200/90">
-                  <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  <span>{effectiveBackendNote}</span>
-                </div>
-              )}
-
-              {activeVariantRuntimeStatus && (
-                <div
-                  className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs ${
-                    activeVariantRuntimeStatus.level === "ready"
-                      ? "bg-emerald-500/8 border-emerald-500/25 text-emerald-200/90"
-                      : "bg-amber-500/8 border-amber-500/25 text-amber-200/90"
-                  }`}
-                >
-                  {activeVariantRuntimeStatus.level === "ready" ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                  ) : (
-                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                  )}
-                  <span>{activeVariantRuntimeStatus.message}</span>
-                </div>
-              )}
-
-              {/* Quick Setup + Memory Fit + Benchmark Card */}
-              {supportsLlmFlags && !form.formCustomCmd.trim() && (
-                <section className="rounded-xl border border-[#222c3e] bg-[#101621] p-4 space-y-3 text-xs">
-                  <div className="flex items-center justify-between gap-2 flex-wrap">
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <strong className="text-[#f3f6fb]">Quick setup</strong>
-                      <Select
-                        size="sm"
-                        className="w-40"
-                        aria-label="Workload profile"
-                        value={form.profile}
-                        onChange={(v) => patch({ profile: v })}
-                        options={[
-                          { value: "edit", label: "Dictation & editing" },
-                          { value: "chat", label: "General chat" },
-                          { value: "code", label: "Coding" },
-                          { value: "long", label: "Long context" },
-                          { value: "server", label: "Multi-client" },
-                        ]}
-                      />
-                    </div>
-                    <button
-                      type="button"
-                      disabled={
-                        duplicateFlags ||
-                        !system ||
-                        quickAdvice.insufficient ||
-                        !selectedVariantMeta?.installed
-                      }
-                      onClick={() =>
-                        patch({
-                          formCtx: String(targetCtx),
-                          slots: String(targetSlots),
-                          formGpuOffloadMode: "auto-fit",
-                          formGpuLayers: "",
-                          formKvCache: profileRecommendedKv,
-                          formConcurrency: tight ? "exclusive" : "auto",
-                        })
-                      }
-                      className="rounded-lg bg-[#f5a623] hover:bg-[#f7b643] px-3 py-1.5 text-xs font-semibold text-[#0b0e14] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
-                    >
-                      Apply to draft
-                    </button>
-                  </div>
-
-                  {/* Live Memory Fit Meter */}
-                  {(() => {
-                    const projectedBytes = live.capacity
-                      ? placedBytes(
-                          draftMem,
-                          model.ggufMeta,
-                          computeGpuLayersAndFit(
-                            form.formGpuOffloadMode,
-                            form.formGpuLayers,
-                          ).gpuLayers,
-                        )
-                      : draftMem.totalBytes;
-                    const budgetBytes =
-                      live.capacity > 0 ? totalVramBytes : live.ram;
-                    const budgetLabel =
-                      live.capacity > 0
-                        ? system && system.gpus.length > 1
-                          ? "single GPU budget"
-                          : "GPU budget"
-                        : "system RAM";
-                    const pct =
-                      budgetBytes > 0
-                        ? Math.min(
-                            100,
-                            Math.round((projectedBytes / budgetBytes) * 100),
-                          )
-                        : 0;
-                    const overBudget =
-                      budgetBytes > 0 && projectedBytes > budgetBytes;
-                    const nearBudget =
-                      budgetBytes > 0 &&
-                      !overBudget &&
-                      projectedBytes > budgetBytes * 0.8;
-                    const barColor = overBudget
-                      ? totalVramBytes > 0 &&
-                        system &&
-                        projectedBytes <= live.ram + live.gpu
-                        ? "bg-amber-400"
-                        : "bg-rose-400"
-                      : nearBudget
-                        ? "bg-amber-400"
-                        : "bg-emerald-400";
-                    return (
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between flex-wrap gap-x-3 gap-y-0.5 text-[11px]">
-                          <span className="text-[#cfd8e8] font-mono">
-                            Draft ~{formatBytes(projectedBytes)}
-                            {budgetBytes > 0
-                              ? ` / ${formatBytes(budgetBytes)} ${budgetLabel}`
-                              : ""}
-                          </span>
-                          <span className="text-[#78849b] font-mono">
-                            Weights {formatBytes(draftMem.weightsBytes)} + KV{" "}
-                            {formatBytes(draftMem.kvBytes)}
-                            {draftMem.mmprojBytes > 0
-                              ? ` + Vision ${formatBytes(draftMem.mmprojBytes)}`
-                              : ""}
-                            {" + "}
-                            {formatBytes(draftMem.overheadBytes)} overhead
-                            {!draftParsedCtx
-                              ? ` (@ ${draftMem.effectiveCtx.toLocaleString()} auto)`
-                              : ""}
-                            {!draftMem.exactKv ? " est." : ""}
-                          </span>
-                        </div>
-                        {budgetBytes > 0 && (
-                          <div className="h-1.5 w-full rounded-full bg-[#1a2230] overflow-hidden">
-                            <div
-                              className={`h-full rounded-full transition-all ${barColor}`}
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })()}
-
-                  <p className="text-[11px] text-[#7c879d]">
-                    Applies{" "}
-                    <span className="font-mono text-[#b8c2d4]">
-                      {targetCtx.toLocaleString()}
-                    </span>{" "}
-                    ctx ·{" "}
-                    <span className="text-[#b8c2d4]">
-                      {profileRecommendedKv
-                        ? `Flash Attn + ${profileRecommendedKv.toUpperCase()} KV`
-                        : "Default KV"}
-                    </span>{" "}
-                    ·{" "}
-                    <span className="text-[#b8c2d4]">
-                      {supportsFitFlag ? "Auto-fit GPU" : "Auto GPU"}
-                    </span>{" "}
-                    · {targetSlots} slot{targetSlots > 1 ? "s" : ""} ·{" "}
-                    {tight ? "Exclusive" : "Auto"}
-                  </p>
-
-                  <AdvisorTools
-                    key={model.filePath + form.formBackend + variant}
-                    model={model}
-                    backend={form.formBackend}
-                    version={selectedVariantMeta?.installedVersion ?? ""}
-                    variant={variant}
-                    installedVariants={selectedBackendVariants}
-                    caps={activeVariantCliCaps}
-                    advice={quickAdvice}
-                    system={system}
-                    draftCtx={draftParsedCtx}
-                    formVariant={form.formVariant}
-                    setFormVariant={(v) => patch({ formVariant: v })}
-                    kvCache={form.formKvCache}
-                    setKvCache={(v) => patch({ formKvCache: v })}
-                    args={form.formExtraArgs}
-                    setArgs={(v) => patch({ formExtraArgs: v })}
-                    onSuiteChange={setBenchmarkSuite}
-                  />
-
-                  {quickAdvice.mmprojSavingsBytes > 0 && (
-                    <p className="text-[11px] text-amber-300/90">
-                      Tip: Vision projector uses{" "}
+              {isRustingStrata ? (
+                rustingStrataArchCompat === false ? (
+                  <div className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-500/10 border border-rose-500/30 text-xs text-rose-200">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                    <span>
+                      Architecture{" "}
                       <span className="font-mono">
-                        {formatBytes(quickAdvice.mmprojSavingsBytes)}
+                        {model.ggufMeta?.architecture}
                       </span>{" "}
-                      VRAM while layers spill to RAM. Disable Vision Projector
-                      below if you only need text chat.
-                    </p>
+                      is not supported by RustingStrata and will fail to load.
+                      Use <span className="font-mono">llama.cpp</span> or{" "}
+                      <span className="font-mono">ik_llama.cpp</span> instead.
+                    </span>
+                  </div>
+                ) : activeVariantRuntimeStatus?.level === "warning" ? (
+                  <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/8 border border-amber-500/25 text-xs text-amber-200/90">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>{activeVariantRuntimeStatus.message}</span>
+                  </div>
+                ) : null
+              ) : (
+                <>
+                  {effectiveBackendNote && (
+                    <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/8 border border-amber-500/25 text-xs text-amber-200/90">
+                      <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <span>{effectiveBackendNote}</span>
+                    </div>
                   )}
 
-                  {duplicateFlags && (
-                    <p className="text-[11px] text-amber-300">
-                      Additional CLI arguments already set inference flags.
-                      Remove duplicates under CLI Overrides before applying a
-                      profile.
-                    </p>
+                  {activeVariantRuntimeStatus && (
+                    <div
+                      className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs ${
+                        activeVariantRuntimeStatus.level === "ready"
+                          ? "bg-emerald-500/8 border-emerald-500/25 text-emerald-200/90"
+                          : "bg-amber-500/8 border-amber-500/25 text-amber-200/90"
+                      }`}
+                    >
+                      {activeVariantRuntimeStatus.level === "ready" ? (
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                      ) : (
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      )}
+                      <span>{activeVariantRuntimeStatus.message}</span>
+                    </div>
                   )}
-                </section>
+                </>
               )}
 
               {/* Section 1: Runtime & Memory (Always Visible) */}
@@ -984,9 +954,24 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                     </label>
                     <Select
                       value={form.formBackend}
-                      onChange={(val) =>
-                        patch({ formBackend: val, formVariant: "" })
-                      }
+                      onChange={(val) => {
+                        const nextPatch: Partial<LocalModelFormState> = {
+                          formBackend: val,
+                          formVariant: "",
+                        };
+                        if (val === "rustingstrata") {
+                          if (
+                            form.formGpuOffloadMode === "all" ||
+                            form.formGpuOffloadMode === "manual"
+                          ) {
+                            nextPatch.formGpuOffloadMode = "auto-fit";
+                            nextPatch.formGpuLayers = "";
+                          }
+                        } else if (form.formKvCache === "q2") {
+                          nextPatch.formKvCache = "";
+                        }
+                        patch(nextPatch);
+                      }}
                       options={availableBackendOptions.map((b) => ({
                         value: b.id,
                         label: b.name,
@@ -1037,9 +1022,17 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                           value={form.formCtx}
                           onChange={(e) => patch({ formCtx: e.target.value })}
                           placeholder={
-                            nativeCtx
-                              ? `Auto (native ${nativeCtx.toLocaleString()})`
-                              : "Default (model native)"
+                            isRustingStrata
+                              ? rustingStrataDefaultsToNativeCtx(
+                                  model.ggufMeta?.architecture,
+                                )
+                                ? nativeCtx
+                                  ? `Auto (native ${nativeCtx.toLocaleString()})`
+                                  : "Default (model native)"
+                                : "Default (4,096)"
+                              : nativeCtx
+                                ? `Auto (native ${nativeCtx.toLocaleString()})`
+                                : "Default (model native)"
                           }
                           className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                         />
@@ -1053,55 +1046,107 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
 
                       <div>
                         <label className="block text-xs text-[#8b95aa] mb-1.5">
-                          GPU Offload
+                          {isRustingStrata ? "Compute Mode" : "GPU Offload"}
                         </label>
-                        <Select
-                          value={form.formGpuOffloadMode}
-                          onChange={(val) => {
-                            const nextMode = val as GpuOffloadUiMode;
-                            patch({
-                              formGpuOffloadMode: nextMode,
-                              formGpuLayers:
-                                nextMode === "manual" &&
-                                form.formGpuLayers === ""
-                                  ? blockCount
-                                    ? String(blockCount)
-                                    : "32"
-                                  : form.formGpuLayers,
-                            });
-                          }}
-                          options={[
-                            {
-                              value: "auto-fit",
-                              label: supportsFitFlag
-                                ? "Auto (Fit at load)"
-                                : "Auto (Backend default)",
-                            },
-                            {
-                              value: "all",
-                              label: blockCount
-                                ? `All layers (${blockCount})`
-                                : "All layers (99)",
-                            },
-                            { value: "cpu", label: "CPU only (0)" },
-                            { value: "manual", label: "Manual layers…" },
-                          ]}
-                        />
-                        {form.formGpuOffloadMode === "manual" && (
-                          <input
-                            type="number"
-                            min={0}
-                            value={form.formGpuLayers}
-                            onChange={(e) =>
-                              patch({ formGpuLayers: e.target.value })
+                        {isRustingStrata ? (
+                          <Select
+                            value={
+                              form.formGpuOffloadMode === "cpu"
+                                ? "cpu"
+                                : form.formStrataGpuBackend || "auto"
                             }
-                            placeholder={
-                              blockCount
-                                ? `0–${blockCount} layers`
-                                : "GPU layer count"
-                            }
-                            className="mt-2 w-full px-3 py-1.5 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                            onChange={(val) => {
+                              if (val === "cpu") {
+                                patch({
+                                  formGpuOffloadMode: "cpu",
+                                  formGpuLayers: "",
+                                  formStrataGpuBackend: "",
+                                });
+                              } else {
+                                patch({
+                                  formGpuOffloadMode: "auto-fit",
+                                  formGpuLayers: "",
+                                  formStrataGpuBackend:
+                                    val === "auto"
+                                      ? ""
+                                      : (val as RustingStrataGpuBackend),
+                                });
+                              }
+                            }}
+                            options={[
+                              {
+                                value: "auto",
+                                label: "GPU · Auto (CUDA → Vulkan)",
+                              },
+                              {
+                                value: "cuda",
+                                label: "GPU · CUDA (--backend cuda)",
+                              },
+                              {
+                                value: "vulkan",
+                                label: "GPU · Vulkan (--backend vulkan)",
+                              },
+                              {
+                                value: "hip",
+                                label: "GPU · HIP (--backend hip)",
+                              },
+                              {
+                                value: "cpu",
+                                label: "CPU only (--fast-cpu)",
+                              },
+                            ]}
                           />
+                        ) : (
+                          <>
+                            <Select
+                              value={form.formGpuOffloadMode}
+                              onChange={(val) => {
+                                const nextMode = val as GpuOffloadUiMode;
+                                patch({
+                                  formGpuOffloadMode: nextMode,
+                                  formGpuLayers:
+                                    nextMode === "manual" &&
+                                    form.formGpuLayers === ""
+                                      ? blockCount
+                                        ? String(blockCount)
+                                        : "32"
+                                      : form.formGpuLayers,
+                                });
+                              }}
+                              options={[
+                                {
+                                  value: "auto-fit",
+                                  label: supportsFitFlag
+                                    ? "Auto (Fit at load)"
+                                    : "Auto (Backend default)",
+                                },
+                                {
+                                  value: "all",
+                                  label: blockCount
+                                    ? `All layers (${blockCount})`
+                                    : "All layers (99)",
+                                },
+                                { value: "cpu", label: "CPU only (0)" },
+                                { value: "manual", label: "Manual layers…" },
+                              ]}
+                            />
+                            {form.formGpuOffloadMode === "manual" && (
+                              <input
+                                type="number"
+                                min={0}
+                                value={form.formGpuLayers}
+                                onChange={(e) =>
+                                  patch({ formGpuLayers: e.target.value })
+                                }
+                                placeholder={
+                                  blockCount
+                                    ? `0–${blockCount} layers`
+                                    : "GPU layer count"
+                                }
+                                className="mt-2 w-full px-3 py-1.5 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            )}
+                          </>
                         )}
                       </div>
 
@@ -1114,23 +1159,48 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                           onChange={(val) =>
                             patch({ formKvCache: val as "" | KvCachePreset })
                           }
-                          options={[
-                            {
-                              value: "",
-                              label: "Default (FP16)",
-                              hint: speedHints.kv["f16"],
-                            },
-                            {
-                              value: "q8_0",
-                              label: "Balanced (Q8_0 + Flash Attn)",
-                              hint: speedHints.kv["q8_0"],
-                            },
-                            {
-                              value: "q4_0",
-                              label: "Compact (Q4_0 + Flash Attn)",
-                              hint: speedHints.kv["q4_0"],
-                            },
-                          ]}
+                          options={
+                            isRustingStrata
+                              ? [
+                                  {
+                                    value: "",
+                                    label: "Default (FP16)",
+                                    hint: speedHints.kv["f16"],
+                                  },
+                                  {
+                                    value: "q8_0",
+                                    label: "Balanced (Q8)",
+                                    hint: speedHints.kv["q8_0"],
+                                  },
+                                  {
+                                    value: "q4_0",
+                                    label: "Compact (Q4)",
+                                    hint: speedHints.kv["q4_0"],
+                                  },
+                                  {
+                                    value: "q2",
+                                    label: "Ultra-compact (Q2)",
+                                    hint: speedHints.kv["q2"],
+                                  },
+                                ]
+                              : [
+                                  {
+                                    value: "",
+                                    label: "Default (FP16)",
+                                    hint: speedHints.kv["f16"],
+                                  },
+                                  {
+                                    value: "q8_0",
+                                    label: "Balanced (Q8_0 + Flash Attn)",
+                                    hint: speedHints.kv["q8_0"],
+                                  },
+                                  {
+                                    value: "q4_0",
+                                    label: "Compact (Q4_0 + Flash Attn)",
+                                    hint: speedHints.kv["q4_0"],
+                                  },
+                                ]
+                          }
                         />
                         {cacheConflict && (
                           <p className="text-[11px] text-amber-300 mt-1">
@@ -1353,6 +1423,187 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 </div>
               </section>
 
+              {/* Section 2.5: RustingStrata Tuning (Collapsed when default) */}
+              {isRustingStrata && !form.formCustomCmd.trim() && (
+                <div className="rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={strataTuningOpen}
+                    onClick={() => setStrataTuningOpen((v) => !v)}
+                    className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[#131a27] transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#7c879c] shrink-0" />
+                      <span className="text-xs font-medium text-[#dce4f2]">
+                        RustingStrata tuning
+                      </span>
+                      <span className="text-[11px] text-[#687389] truncate">
+                        Host KV cache, VRAM margin, MTP drafts, PLE reads &amp;
+                        arena
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {strataTuningActiveCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-mono text-[#f5b038]">
+                          {strataTuningActiveCount} active
+                        </span>
+                      )}
+                      <ChevronRight
+                        className={`w-4 h-4 text-[#7c879c] transition-transform ${
+                          strataTuningOpen ? "rotate-90 text-[#f5b038]" : ""
+                        }`}
+                      />
+                    </div>
+                  </button>
+
+                  {strataTuningOpen && (
+                    <div className="px-4 pb-4 pt-3 border-t border-[#1c2332] space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs text-[#8b95aa] mb-1.5">
+                            KV Cache Placement (--kv-host)
+                          </label>
+                          <Select
+                            value={form.formStrataKvHost ? "host" : "gpu"}
+                            onChange={(val) =>
+                              patch({ formStrataKvHost: val === "host" })
+                            }
+                            options={[
+                              { value: "gpu", label: "GPU VRAM (default)" },
+                              {
+                                value: "host",
+                                label: "Host RAM (--kv-host all)",
+                              },
+                            ]}
+                          />
+                          <p className="text-[11px] text-[#6e798f] mt-1">
+                            Moving KV to host RAM frees VRAM for more GPU expert
+                            slots.
+                          </p>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs text-[#8b95aa] mb-1.5">
+                            VRAM Margin (MB)
+                          </label>
+                          <input
+                            type="number"
+                            min={0}
+                            step={64}
+                            value={form.formStrataVramMarginMb}
+                            onChange={(e) =>
+                              patch({ formStrataVramMarginMb: e.target.value })
+                            }
+                            placeholder="512 (default)"
+                            className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                          />
+                          <p className="text-[11px] text-[#6e798f] mt-1">
+                            Free VRAM floor per GPU via{" "}
+                            <span className="font-mono text-[#9aa4b8]">
+                              --vram-margin
+                            </span>
+                            .
+                          </p>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs text-[#8b95aa] mb-1.5">
+                            Speculative Decoding (--mtp)
+                          </label>
+                          <Select
+                            value={form.formStrataMtpDrafts}
+                            onChange={(val) =>
+                              patch({ formStrataMtpDrafts: val })
+                            }
+                            options={[
+                              { value: "", label: "Auto (calibrated / off)" },
+                              { value: "0", label: "Off (0)" },
+                              { value: "1", label: "1 draft" },
+                              { value: "2", label: "2 drafts" },
+                              { value: "3", label: "3 drafts" },
+                              { value: "4", label: "4 drafts" },
+                            ]}
+                          />
+                          {Number(form.slots) > 1 &&
+                            form.formStrataMtpDrafts !== "" &&
+                            form.formStrataMtpDrafts !== "0" && (
+                              <p className="text-[11px] text-amber-300 mt-1">
+                                RustingStrata disables MTP drafting when
+                                Parallel Slots &gt; 1.
+                              </p>
+                            )}
+                        </div>
+
+                        <div>
+                          <label className="block text-xs text-[#8b95aa] mb-1.5">
+                            PLE Table Reads (--ple-rows)
+                          </label>
+                          <Select
+                            value={form.formStrataPleRows}
+                            onChange={(val) =>
+                              patch({
+                                formStrataPleRows:
+                                  val as "" | RustingStrataPleRows,
+                              })
+                            }
+                            options={[
+                              { value: "", label: "Backend default" },
+                              { value: "auto", label: "Auto (page cache)" },
+                              { value: "ram", label: "Preload in RAM (ram)" },
+                              {
+                                value: "disk",
+                                label: "Direct from disk (disk)",
+                              },
+                            ]}
+                          />
+                          <p className="text-[11px] text-[#6e798f] mt-1">
+                            Controls n-gram table reads for Qwen4 / Qwen3.8
+                            Flash-Next.
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={form.formStrataArena}
+                          onClick={() =>
+                            patch({ formStrataArena: !form.formStrataArena })
+                          }
+                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
+                        >
+                          <div>
+                            <div className="text-xs font-medium text-[#e6ecf5]">
+                              Weight Arena (--arena)
+                            </div>
+                            <p className="text-[11px] text-[#6e798f] mt-0.5">
+                              Load weights into anonymous RAM when 6 GiB+ is
+                              free; pins memory for faster CUDA transfers.
+                            </p>
+                          </div>
+                          <span
+                            className={`w-9 h-5 rounded-full transition-colors p-0.5 flex items-center shrink-0 ${
+                              form.formStrataArena
+                                ? "bg-[#f5a623]"
+                                : "bg-[#242d3e]"
+                            }`}
+                          >
+                            <span
+                              className={`w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${
+                                form.formStrataArena
+                                  ? "translate-x-4"
+                                  : "translate-x-0"
+                              }`}
+                            />
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Section 3: CLI & Command Overrides (Collapsed only when empty) */}
               <div className="rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
                 <button
@@ -1396,12 +1647,30 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                           patch({ formExtraArgs: e.target.value })
                         }
                         placeholder={
-                          supportsLlmFlags
-                            ? "Example: --flash-attn on --threads 8"
-                            : "Optional CLI flags passed to the backend binary"
+                          isRustingStrata
+                            ? "Example: --backend vulkan --kv-host all --threads 8"
+                            : supportsLlmFlags
+                              ? "Example: --flash-attn on --threads 8"
+                              : "Optional CLI flags passed to the backend binary"
                         }
                         className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                       />
+                      {llamaOnlyFlagsInStrata && (
+                        <div className="flex items-start gap-2 mt-2 p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-[11px] text-rose-200 leading-snug">
+                          <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                          <span>
+                            Detected{" "}
+                            <span className="font-mono">llama.cpp</span> flags
+                            that RustingStrata does not recognize (e.g.{" "}
+                            <span className="font-mono">-fa</span>,{" "}
+                            <span className="font-mono">-ctk</span>,{" "}
+                            <span className="font-mono">-ngl</span>,{" "}
+                            <span className="font-mono">--n-cpu-moe</span>,{" "}
+                            <span className="font-mono">-c</span>). Remove them
+                            before launching.
+                          </span>
+                        </div>
+                      )}
                     </div>
 
                     <div>
@@ -1424,6 +1693,53 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 )}
               </div>
             </div>
+          )}
+
+          {/* BENCHMARK TAB */}
+          {detailTab === "benchmark" && (
+            <ModelBenchmarkTab
+              model={model}
+              backend={form.formBackend}
+              variant={variant}
+              installedVariants={selectedBackendVariants}
+              version={selectedVariantMeta?.installedVersion ?? ""}
+              caps={activeVariantCliCaps}
+              system={system}
+              draftCtx={draftParsedCtx}
+              draftSlots={Number(form.slots) || 1}
+              draftGpuLayers={
+                computeGpuLayersAndFit(
+                  form.formGpuOffloadMode,
+                  form.formGpuLayers,
+                ).gpuLayers
+              }
+              draftMmproj={form.formMmproj}
+              draftStrata={draftStrataOpts}
+              onApplyStrata={(next) => {
+                patch({
+                  formGpuOffloadMode: next?.gpuBackend
+                    ? "auto-fit"
+                    : form.formGpuOffloadMode,
+                  formGpuLayers: next?.gpuBackend ? "" : form.formGpuLayers,
+                  formStrataGpuBackend: next?.gpuBackend ?? "",
+                  formStrataKvHost: Boolean(next?.kvHost),
+                  formStrataArena: Boolean(next?.arena),
+                });
+                if (next?.kvHost || next?.arena) {
+                  setStrataTuningOpen(true);
+                }
+              }}
+              formVariant={form.formVariant}
+              setFormVariant={(v) => patch({ formVariant: v })}
+              kvCache={form.formKvCache}
+              setKvCache={(v) => patch({ formKvCache: v })}
+              args={form.formExtraArgs}
+              setArgs={(v) => patch({ formExtraArgs: v })}
+              hasCustomCmd={Boolean(form.formCustomCmd.trim())}
+              onSuiteChange={setBenchmarkSuite}
+              onGoToBackends={onGoToBackends}
+              onGoToConfig={() => onChangeDetailTab("config")}
+            />
           )}
 
           {/* FILES & INFO TAB */}

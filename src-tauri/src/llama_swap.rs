@@ -1,6 +1,6 @@
 use crate::backends::{
     find_installed_backend_binary_and_variant, find_installed_binary_for_backend,
-    find_installed_cuda_runtime_dirs,
+    find_installed_cuda_runtime_dirs, find_installed_cuda_runtime_dirs_with_labels,
 };
 use crate::models::scan_local_models;
 use crate::state::AppState;
@@ -102,6 +102,8 @@ struct SwapModelEntry {
     ttl: u32,
     #[serde(rename = "checkEndpoint", skip_serializing_if = "Option::is_none")]
     check_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    env: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -240,6 +242,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                         proxy: None,
                         ttl,
                         check_endpoint: None,
+                        env: Vec::new(),
                     },
                 );
                 routable_meta.push((m.id, m.task, m.concurrency));
@@ -272,6 +275,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                     } else {
                         Some(cb.check_endpoint.clone())
                     },
+                    env: Vec::new(),
                 },
             );
             routable_meta.push((m.id, m.task, m.concurrency));
@@ -286,7 +290,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
             continue;
         };
 
-        let (cmd, proxy, check_endpoint) = match m.backend_id.as_str() {
+        let (cmd, proxy, check_endpoint, env) = match m.backend_id.as_str() {
             "llama.cpp" | "ik_llama.cpp" => {
                 let caps =
                     crate::backends::probe_binary_cli_caps(state, &bin_path).unwrap_or_default();
@@ -294,12 +298,33 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                     build_llama_server_cmd(&bin_path, &m, caps),
                     None,
                     Some("/health".to_string()),
+                    Vec::new(),
+                )
+            }
+            "rustingstrata" => {
+                let explicit_gpu_backend = m
+                    .rustingstrata
+                    .as_ref()
+                    .and_then(|o| o.gpu_backend.as_deref());
+                let needs_cuda_env = m.gpu_layers != Some(0)
+                    && !matches!(explicit_gpu_backend, Some("vulkan" | "hip"));
+                let env = if needs_cuda_env {
+                    build_rustingstrata_env(state)
+                } else {
+                    Vec::new()
+                };
+                (
+                    build_rustingstrata_server_cmd(&bin_path, &m),
+                    None,
+                    Some("/health".to_string()),
+                    env,
                 )
             }
             "whisper.cpp" => (
                 build_whisper_server_cmd(&bin_path, &m.file_path, &m.extra_args),
                 None,
                 Some("/".to_string()),
+                Vec::new(),
             ),
             "sherpa-onnx" => {
                 let mut sherpa_args =
@@ -332,6 +357,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                     parts.join(" "),
                     Some("http://127.0.0.1:${PORT}".to_string()),
                     Some("/health".to_string()),
+                    Vec::new(),
                 )
             }
             "stable-diffusion.cpp" => {
@@ -343,7 +369,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                 if !m.extra_args.trim().is_empty() {
                     parts.push(m.extra_args.trim().to_string());
                 }
-                (parts.join(" "), None, None)
+                (parts.join(" "), None, None, Vec::new())
             }
             _ => continue,
         };
@@ -358,6 +384,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                 proxy,
                 ttl,
                 check_endpoint,
+                env,
             },
         );
         routable_meta.push((m.id, m.task, m.concurrency));
@@ -402,7 +429,11 @@ fn build_llama_server_cmd(
     {
         parts.push("--fit on".to_string());
     }
-    if let Some(kv) = m.kv_cache_preset.as_deref() {
+    if let Some(kv) = m
+        .kv_cache_preset
+        .as_deref()
+        .filter(|kv| matches!(*kv, "q8_0" | "q4_0"))
+    {
         if caps.supports_kv_quant {
             if !extra_args_has_flag(&m.extra_args, &["-fa", "--flash-attn"]) {
                 if caps.supports_fa_value {
@@ -432,6 +463,99 @@ fn build_llama_server_cmd(
     }
     if m.task == "embed" {
         parts.push("--embedding".to_string());
+    }
+    if !m.extra_args.trim().is_empty() {
+        parts.push(m.extra_args.trim().to_string());
+    }
+    parts.join(" ")
+}
+
+fn build_rustingstrata_server_cmd(bin_path: &str, m: &crate::models::LocalModel) -> String {
+    let strata = m.rustingstrata.as_ref();
+    let mut parts = vec![format!("\"{}\"", bin_path), "serve".to_string()];
+    if !extra_args_has_flag(&m.extra_args, &["--addr"]) {
+        parts.push("--addr 127.0.0.1:${PORT}".to_string());
+    }
+    parts.push(format!("--model \"{}\"", m.file_path));
+    if !extra_args_has_flag(&m.extra_args, &["--no-webui"]) {
+        parts.push("--no-webui".to_string());
+    }
+    let is_cpu = m.gpu_layers == Some(0);
+    if !extra_args_has_flag(&m.extra_args, &["--gpu", "--fast-cpu"]) {
+        if is_cpu {
+            parts.push("--fast-cpu".to_string());
+        } else {
+            parts.push("--gpu".to_string());
+        }
+    }
+    if !is_cpu && !extra_args_has_flag(&m.extra_args, &["--backend"]) {
+        if let Some(gpu_backend) = strata.and_then(|o| o.gpu_backend.as_deref()) {
+            if matches!(gpu_backend, "cuda" | "vulkan" | "hip") {
+                parts.push(format!("--backend {gpu_backend}"));
+            }
+        }
+    }
+    if let Some(slots) = m.parallel_slots.filter(|n| *n > 0) {
+        if !extra_args_has_flag(&m.extra_args, &["--parallel"]) {
+            parts.push(format!("--parallel {slots}"));
+        }
+    }
+    if let Some(ctx) = m.ctx_size {
+        if !extra_args_has_flag(&m.extra_args, &["--ctx"]) {
+            parts.push(format!("--ctx {ctx}"));
+        }
+    }
+    if let Some(kv) = m.kv_cache_preset.as_deref() {
+        if !extra_args_has_flag(&m.extra_args, &["--kv", "--k", "--v"]) {
+            let mapped = match kv {
+                "q8_0" => Some("q8"),
+                "q4_0" => Some("q4"),
+                "q2" => Some("q2"),
+                _ => None,
+            };
+            if let Some(kv_flag) = mapped {
+                parts.push(format!("--kv {kv_flag}"));
+            }
+        }
+    }
+    if strata.and_then(|o| o.kv_host) == Some(true)
+        && !extra_args_has_flag(&m.extra_args, &["--kv-host"])
+    {
+        parts.push("--kv-host all".to_string());
+    }
+    if let Some(margin) = strata.and_then(|o| o.vram_margin_mb) {
+        if !extra_args_has_flag(&m.extra_args, &["--vram-margin"]) {
+            parts.push(format!("--vram-margin {margin}"));
+        }
+    }
+    if let Some(drafts) = strata.and_then(|o| o.mtp_drafts) {
+        if !extra_args_has_flag(&m.extra_args, &["--mtp"]) {
+            parts.push(format!("--mtp {drafts}"));
+        }
+    }
+    if let Some(ple_rows) = strata.and_then(|o| o.ple_rows.as_deref()) {
+        if matches!(ple_rows, "auto" | "ram" | "disk")
+            && !extra_args_has_flag(&m.extra_args, &["--ple-rows"])
+        {
+            parts.push(format!("--ple-rows {ple_rows}"));
+        }
+    }
+    if strata.and_then(|o| o.arena) == Some(true)
+        && !extra_args_has_flag(&m.extra_args, &["--arena"])
+    {
+        parts.push("--arena".to_string());
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--mmproj"]) {
+        if m.mmproj_path.as_deref() == Some("") {
+            parts.push("--mmproj none".to_string());
+        } else if let Some(mmproj) = crate::inventory::resolve_effective_mmproj(
+            m.mmproj_path.as_deref(),
+            m.detected_mmproj_path.as_deref(),
+        ) {
+            if Path::new(mmproj).is_file() {
+                parts.push(format!("--mmproj \"{}\"", mmproj));
+            }
+        }
     }
     if !m.extra_args.trim().is_empty() {
         parts.push(m.extra_args.trim().to_string());
@@ -565,8 +689,11 @@ fn build_hooks(preload_models: Vec<String>) -> Option<SwapHooks> {
 
 fn make_config(state: &AppState) -> Result<SwapConfig, String> {
     let (models_map, groups_map, preload_models) = build_models_and_groups(state)?;
+    let has_rustingstrata = models_map
+        .values()
+        .any(|entry| entry.cmd.to_ascii_lowercase().contains("rustingstrata"));
     let cfg = SwapConfig {
-        health_check_timeout: 180,
+        health_check_timeout: if has_rustingstrata { 600 } else { 180 },
         models: models_map,
         groups: groups_map,
         hooks: build_hooks(preload_models),
@@ -1116,7 +1243,7 @@ pub async fn load_model(state: &AppState, id: &str) -> Result<String, String> {
     }
     let result = tokio::select! {
     _=token.cancelled()=>Err("Stopped waiting for model. llama-swap may finish loading it.".into()),
-    r=tokio::time::timeout(std::time::Duration::from_secs(195),wait_for_model(state,id))=>r.unwrap_or_else(|_|Err(format!("Timed out waiting for {id} after 195 seconds")))
+    r=wait_for_model(state,id)=>r
     };
     state.pending_loads.lock().unwrap().remove(id);
     result
@@ -1124,7 +1251,7 @@ pub async fn load_model(state: &AppState, id: &str) -> Result<String, String> {
 async fn wait_for_model(state: &AppState, id: &str) -> Result<String, String> {
     let owned = state.clone();
     let key = id.to_owned();
-    let (endpoint, changed) = tokio::task::spawn_blocking(move || {
+    let (endpoint, changed, health_check_timeout) = tokio::task::spawn_blocking(move || {
         let _writer = owned.config_writer.lock().map_err(|e| e.to_string())?;
         let config = make_config(&owned)?;
         let entry = config.models.get(&key).ok_or_else(|| {
@@ -1132,10 +1259,15 @@ async fn wait_for_model(state: &AppState, id: &str) -> Result<String, String> {
         })?;
         let yaml = render_config(&config)?;
         let changed = write_text_if_changed(&owned.config_yaml_path(), &yaml)?;
-        Ok::<_, String>((entry.check_endpoint.clone(), changed))
+        Ok::<_, String>((
+            entry.check_endpoint.clone(),
+            changed,
+            config.health_check_timeout,
+        ))
     })
     .await
     .map_err(|e| e.to_string())??;
+    let timeout_secs = u64::from(health_check_timeout) + 15;
     let (host, port) = {
         let s = state.settings.lock().map_err(|e| e.to_string())?;
         (s.listen_host.clone(), s.listen_port)
@@ -1150,51 +1282,59 @@ async fn wait_for_model(state: &AppState, id: &str) -> Result<String, String> {
     let started = std::time::Instant::now();
     let mut delay = 50;
     let mut seen = false;
-    loop {
-        let resp = state
-            .http_client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        let code = resp.status().as_u16();
-        let body = if code >= 400 {
-            resp.text().await.unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let router = get_router_status(state).await;
-        let entry = router.running_model_states.iter().find(|m| m.id == id);
-        let ready = entry.is_some_and(|m| m.state.eq_ignore_ascii_case("ready"));
-        if is_upstream_ready_status(code, flexible, ready) {
-            return Ok(format!(
-                "{id} ready in {} ms",
-                started.elapsed().as_millis()
-            ));
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+        loop {
+            let resp = state
+                .http_client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            let code = resp.status().as_u16();
+            let body = if code >= 400 {
+                resp.text().await.unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let router = get_router_status(state).await;
+            let entry = router.running_model_states.iter().find(|m| m.id == id);
+            let ready = entry.is_some_and(|m| m.state.eq_ignore_ascii_case("ready"));
+            if is_upstream_ready_status(code, flexible, ready) {
+                return Ok(format!(
+                    "{id} ready in {} ms",
+                    started.elapsed().as_millis()
+                ));
+            }
+            if router.running && seen && entry.is_none() {
+                return Err(format!("{id} exited before becoming ready"));
+            }
+            seen |= entry.is_some();
+            let reloading = started.elapsed().as_secs() < 6
+                && (is_transient_reload_error(code, &body) || code == 404 && changed);
+            if !reloading
+                && !matches!(code, 502 | 503)
+                && (code >= 400 && !(flexible && matches!(code, 404 | 426) && entry.is_some()))
+            {
+                return Err(format!(
+                    "Failed to load {id} (HTTP {code}): {}",
+                    body.chars().take(300).collect::<String>()
+                ));
+            }
+            if !seen && started.elapsed().as_secs() > 6 && router.running {
+                return Err(format!(
+                    "{id} is missing from llama-swap. Check the active configuration."
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+            delay = (delay * 2).min(500);
         }
-        if router.running && seen && entry.is_none() {
-            return Err(format!("{id} exited before becoming ready"));
-        }
-        seen |= entry.is_some();
-        let reloading = started.elapsed().as_secs() < 6
-            && (is_transient_reload_error(code, &body) || code == 404 && changed);
-        if !reloading
-            && !matches!(code, 502 | 503)
-            && (code >= 400 && !(flexible && matches!(code, 404 | 426) && entry.is_some()))
-        {
-            return Err(format!(
-                "Failed to load {id} (HTTP {code}): {}",
-                body.chars().take(300).collect::<String>()
-            ));
-        }
-        if !seen && started.elapsed().as_secs() > 6 && router.running {
-            return Err(format!(
-                "{id} is missing from llama-swap. Check the active configuration."
-            ));
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        delay = (delay * 2).min(500);
-    }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(format!(
+            "Timed out waiting for {id} after {timeout_secs} seconds"
+        ))
+    })
 }
 pub async fn unload_model(state: &AppState, model_id: &str) -> Result<(), String> {
     let (host, port) = {
@@ -1759,6 +1899,237 @@ fn build_sherpa_onnx_runtime_args(
     (args, extra_dll_dirs)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RustingStrataRuntimeStatus {
+    pub has_nvidia_gpu: bool,
+    pub has_any_gpu: bool,
+    pub nvrtc_path: Option<PathBuf>,
+    pub nvrtc_source: Option<String>,
+    pub needs_env_override: bool,
+}
+
+impl RustingStrataRuntimeStatus {
+    pub fn to_variant_runtime_status(&self) -> crate::backends::VariantRuntimeStatus {
+        if self.has_nvidia_gpu {
+            if let Some(src) = &self.nvrtc_source {
+                let message = if self.needs_env_override {
+                    format!("CUDA ready — NVRTC auto-detected from {src}.")
+                } else {
+                    format!("CUDA ready — NVRTC detected ({src}).")
+                };
+                crate::backends::VariantRuntimeStatus {
+                    level: "ready".into(),
+                    message,
+                }
+            } else {
+                crate::backends::VariantRuntimeStatus {
+                    level: "ready".into(),
+                    message: "Vulkan ready — no CUDA NVRTC found; will run on GPU via Vulkan."
+                        .into(),
+                }
+            }
+        } else if self.has_any_gpu {
+            crate::backends::VariantRuntimeStatus {
+                level: "ready".into(),
+                message: "GPU ready — runs via Vulkan (or HIP on AMD ROCm).".into(),
+            }
+        } else {
+            crate::backends::VariantRuntimeStatus {
+                level: "ready".into(),
+                message: "Ready — runs via Vulkan if supported, or fast CPU.".into(),
+            }
+        }
+    }
+
+    pub fn probe_summary(&self) -> String {
+        if self.has_nvidia_gpu {
+            if let Some(src) = &self.nvrtc_source {
+                if self.needs_env_override {
+                    format!("CUDA ready (NVRTC auto-detected from {src}).")
+                } else {
+                    format!("CUDA ready (NVRTC detected via {src}).")
+                }
+            } else {
+                "No CUDA NVRTC found — will run on GPU via Vulkan.".to_string()
+            }
+        } else if self.has_any_gpu {
+            "GPU ready via Vulkan / HIP.".to_string()
+        } else {
+            "Ready via Vulkan / fast CPU.".to_string()
+        }
+    }
+}
+
+fn inspect_rustingstrata_nvrtc_in_dirs(
+    has_nvidia_gpu: bool,
+    has_any_gpu: bool,
+    prefer_cuda_13: bool,
+    env_nvrtc: Option<&Path>,
+    system_dirs: &[PathBuf],
+    standard_cuda_dirs: &[PathBuf],
+    tonic_cuda_dirs: &[(String, PathBuf)],
+) -> RustingStrataRuntimeStatus {
+    if !has_nvidia_gpu {
+        return RustingStrataRuntimeStatus {
+            has_nvidia_gpu,
+            has_any_gpu,
+            nvrtc_path: None,
+            nvrtc_source: None,
+            needs_env_override: false,
+        };
+    }
+
+    if let Some(p) = env_nvrtc.filter(|p| p.is_file()) {
+        return RustingStrataRuntimeStatus {
+            has_nvidia_gpu,
+            has_any_gpu,
+            nvrtc_path: Some(p.to_path_buf()),
+            nvrtc_source: Some("STRATA_NVRTC".to_string()),
+            needs_env_override: false,
+        };
+    }
+
+    let dll_names: [&str; 2] = if prefer_cuda_13 {
+        ["nvrtc64_130_0.dll", "nvrtc64_120_0.dll"]
+    } else {
+        ["nvrtc64_120_0.dll", "nvrtc64_130_0.dll"]
+    };
+
+    for dll in dll_names {
+        if let Some(dir) = find_dll_in_dirs(system_dirs, dll) {
+            return RustingStrataRuntimeStatus {
+                has_nvidia_gpu,
+                has_any_gpu,
+                nvrtc_path: Some(dir.join(dll)),
+                nvrtc_source: Some("system PATH / CUDA_PATH".to_string()),
+                needs_env_override: false,
+            };
+        }
+    }
+
+    for dll in dll_names {
+        if let Some(dir) = find_dll_in_dirs(standard_cuda_dirs, dll) {
+            return RustingStrataRuntimeStatus {
+                has_nvidia_gpu,
+                has_any_gpu,
+                nvrtc_path: Some(dir.join(dll)),
+                nvrtc_source: Some("CUDA Toolkit".to_string()),
+                needs_env_override: true,
+            };
+        }
+    }
+
+    for dll in dll_names {
+        for (label, dir) in tonic_cuda_dirs {
+            let candidate = dir.join(dll);
+            if candidate.is_file() {
+                return RustingStrataRuntimeStatus {
+                    has_nvidia_gpu,
+                    has_any_gpu,
+                    nvrtc_path: Some(candidate),
+                    nvrtc_source: Some(label.clone()),
+                    needs_env_override: true,
+                };
+            }
+        }
+    }
+
+    RustingStrataRuntimeStatus {
+        has_nvidia_gpu,
+        has_any_gpu,
+        nvrtc_path: None,
+        nvrtc_source: None,
+        needs_env_override: false,
+    }
+}
+
+pub fn inspect_rustingstrata_runtime(state: &AppState) -> RustingStrataRuntimeStatus {
+    let cuda_ver = crate::nvidia::cuda_version();
+    let has_nvidia_gpu = cuda_ver.is_some();
+    let has_any_gpu = has_nvidia_gpu
+        || state
+            .cached_static_gpus
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|gpus| !gpus.is_empty()))
+            .unwrap_or(false);
+    let prefer_cuda_13 = cuda_ver.is_some_and(|v| v >= 13000);
+
+    let env_nvrtc = std::env::var_os("STRATA_NVRTC")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let mut system_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+        let bin = PathBuf::from(&cuda_path).join("bin");
+        if bin.is_dir() {
+            system_dirs.push(bin.clone());
+            let x64 = bin.join("x64");
+            if x64.is_dir() {
+                system_dirs.push(x64);
+            }
+        }
+    }
+
+    let mut standard_cuda_dirs: Vec<PathBuf> = Vec::new();
+    let majors: [&str; 2] = if prefer_cuda_13 {
+        ["13", "12"]
+    } else {
+        ["12", "13"]
+    };
+    for major in majors {
+        for dir in collect_standard_windows_cuda_dirs(major) {
+            let x64 = dir.join("x64");
+            if !standard_cuda_dirs.iter().any(|d| paths_equal(d, &dir)) {
+                standard_cuda_dirs.push(dir);
+            }
+            if x64.is_dir() && !standard_cuda_dirs.iter().any(|d| paths_equal(d, &x64)) {
+                standard_cuda_dirs.push(x64);
+            }
+        }
+    }
+
+    let mut tonic_cuda_dirs = Vec::new();
+    for major in majors {
+        tonic_cuda_dirs.extend(find_installed_cuda_runtime_dirs_with_labels(state, major));
+    }
+
+    inspect_rustingstrata_nvrtc_in_dirs(
+        has_nvidia_gpu,
+        has_any_gpu,
+        prefer_cuda_13,
+        env_nvrtc.as_deref(),
+        &system_dirs,
+        &standard_cuda_dirs,
+        &tonic_cuda_dirs,
+    )
+}
+
+pub(crate) fn build_rustingstrata_env(state: &AppState) -> Vec<String> {
+    let status = inspect_rustingstrata_runtime(state);
+    if status.needs_env_override {
+        if let Some(path) = status.nvrtc_path {
+            let mut env = vec![format!("STRATA_NVRTC={}", path.to_string_lossy())];
+            if let Some(dir) = path.parent() {
+                let dir_str = dir.to_string_lossy();
+                if let Ok(current_path) = std::env::var("PATH") {
+                    if !current_path.is_empty() {
+                        #[cfg(windows)]
+                        let sep = ';';
+                        #[cfg(not(windows))]
+                        let sep = ':';
+                        env.push(format!("PATH={dir_str}{sep}{current_path}"));
+                    }
+                }
+            }
+            return env;
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2093,6 +2464,7 @@ mod tests {
             gpu_fit_mode: "auto".into(),
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
+            rustingstrata: None,
             detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
             detected_mmproj_size_bytes: 4,
             available_mmproj_files: Vec::new(),
@@ -2147,5 +2519,166 @@ mod tests {
         assert!(!manual_cmd.contains(&tmp.to_string_lossy().to_string()));
 
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn builds_rustingstrata_server_cmd_with_spaces_kv_mmproj_and_cpu_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tonic strata mmproj test {}.gguf",
+            std::process::id()
+        ));
+        fs::write(&tmp, b"stub").unwrap();
+
+        let base_model = crate::models::LocalModel {
+            id: "qwen3.6-35b".into(),
+            name: "qwen3.6-35b".into(),
+            file_path: "C:\\My Models\\Qwen 3.6\\Qwen3.6-35B-A3B.gguf".into(),
+            size_bytes: 1_000_000,
+            backend_id: "rustingstrata".into(),
+            task: "vision".into(),
+            quantization: Some("Q5_K_M".into()),
+            format: "GGUF".into(),
+            source_dir: "C:\\My Models".into(),
+            favorite: false,
+            variant_id: None,
+            parallel_slots: Some(4),
+            ctx_size: Some(32768),
+            gpu_layers: None,
+            gpu_fit_mode: "auto".into(),
+            kv_cache_preset: Some("q8_0".into()),
+            mmproj_path: None,
+            rustingstrata: None,
+            detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
+            detected_mmproj_size_bytes: 4,
+            available_mmproj_files: Vec::new(),
+            gguf_meta: None,
+            extra_args: String::new(),
+            ttl_secs: None,
+            custom_cmd: None,
+            concurrency: "auto".into(),
+            preload_on_start: false,
+            has_installed_backend: true,
+            routable: true,
+            backend_note: None,
+        };
+
+        let bin = "C:\\Program Files\\Tonic\\backends\\rustingstrata\\win-x64\\rustingstrata.exe";
+        let cmd = build_rustingstrata_server_cmd(bin, &base_model);
+        assert!(cmd.starts_with(&format!("\"{}\" serve ", bin)));
+        assert!(cmd.contains("--addr 127.0.0.1:${PORT}"));
+        assert!(cmd.contains("--model \"C:\\My Models\\Qwen 3.6\\Qwen3.6-35B-A3B.gguf\""));
+        assert!(cmd.contains("--no-webui"));
+        assert!(cmd.contains("--gpu"));
+        assert!(!cmd.contains("--fast-cpu"));
+        assert!(cmd.contains("--parallel 4"));
+        assert!(cmd.contains("--ctx 32768"));
+        assert!(cmd.contains("--kv q8"));
+        assert!(cmd.contains(&format!("--mmproj \"{}\"", tmp.to_string_lossy())));
+
+        // CPU-only mode uses --fast-cpu, q4_0 maps to --kv q4, and disabled mmproj emits --mmproj none
+        let mut cpu_model = base_model.clone();
+        cpu_model.gpu_layers = Some(0);
+        cpu_model.kv_cache_preset = Some("q4_0".into());
+        cpu_model.mmproj_path = Some(String::new());
+        let cpu_cmd = build_rustingstrata_server_cmd(bin, &cpu_model);
+        assert!(cpu_cmd.contains("--fast-cpu"));
+        assert!(!cpu_cmd.contains("--gpu"));
+        assert!(cpu_cmd.contains("--kv q4"));
+        assert!(cpu_cmd.contains("--mmproj none"));
+
+        // Structured RustingStrata tuning options + q2 KV cache
+        let mut tuned = base_model.clone();
+        tuned.kv_cache_preset = Some("q2".into());
+        tuned.rustingstrata = Some(crate::state::RustingStrataOptions {
+            gpu_backend: Some("vulkan".into()),
+            kv_host: Some(true),
+            vram_margin_mb: Some(768),
+            mtp_drafts: Some(2),
+            ple_rows: Some("ram".into()),
+            arena: Some(true),
+        });
+        let tuned_cmd = build_rustingstrata_server_cmd(bin, &tuned);
+        assert!(tuned_cmd.contains("--gpu"));
+        assert!(tuned_cmd.contains("--backend vulkan"));
+        assert!(tuned_cmd.contains("--kv q2"));
+        assert!(tuned_cmd.contains("--kv-host all"));
+        assert!(tuned_cmd.contains("--vram-margin 768"));
+        assert!(tuned_cmd.contains("--mtp 2"));
+        assert!(tuned_cmd.contains("--ple-rows ram"));
+        assert!(tuned_cmd.contains("--arena"));
+
+        // Explicit extra_args flags suppress duplicate generated flags
+        let mut custom = tuned.clone();
+        custom.extra_args =
+            "--backend cuda --kv turbo4 --ctx 8192 --mmproj none --kv-host 16 --vram-margin 256 --mtp 0 --ple-rows disk"
+                .into();
+        let custom_cmd = build_rustingstrata_server_cmd(bin, &custom);
+        assert!(custom_cmd.contains("--backend cuda"));
+        assert!(!custom_cmd.contains("--backend vulkan"));
+        assert!(custom_cmd.contains("--kv turbo4"));
+        assert!(!custom_cmd.contains("--kv q2"));
+        assert!(!custom_cmd.contains("--ctx 32768"));
+        assert!(!custom_cmd.contains("--kv-host all"));
+        assert!(!custom_cmd.contains("--vram-margin 768"));
+        assert!(!custom_cmd.contains("--mtp 2"));
+        assert!(!custom_cmd.contains("--ple-rows ram"));
+        assert!(!custom_cmd.contains(&tmp.to_string_lossy().to_string()));
+
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn detects_rustingstrata_nvrtc_from_tonic_cuda_backend() {
+        let root =
+            std::env::temp_dir().join(format!("tonic-strata-nvrtc-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let whisper_dir = root.join("whisper-cuda");
+        fs::create_dir_all(&whisper_dir).unwrap();
+        let nvrtc = whisper_dir.join("nvrtc64_120_0.dll");
+        fs::write(&nvrtc, b"stub").unwrap();
+
+        let status = inspect_rustingstrata_nvrtc_in_dirs(
+            true,
+            true,
+            true,
+            None,
+            &[],
+            &[],
+            &[("whisper.cpp".to_string(), whisper_dir.clone())],
+        );
+        assert_eq!(status.nvrtc_path.as_deref(), Some(nvrtc.as_path()));
+        assert_eq!(status.nvrtc_source.as_deref(), Some("whisper.cpp"));
+        assert!(status.needs_env_override);
+        assert!(status
+            .to_variant_runtime_status()
+            .message
+            .contains("whisper.cpp"));
+
+        // When on system PATH, no env override is needed
+        let sys_status = inspect_rustingstrata_nvrtc_in_dirs(
+            true,
+            true,
+            false,
+            None,
+            std::slice::from_ref(&whisper_dir),
+            &[],
+            &[],
+        );
+        assert!(!sys_status.needs_env_override);
+        assert_eq!(
+            sys_status.nvrtc_source.as_deref(),
+            Some("system PATH / CUDA_PATH")
+        );
+
+        // When missing on NVIDIA, falls back cleanly to Vulkan
+        let fallback = inspect_rustingstrata_nvrtc_in_dirs(true, true, true, None, &[], &[], &[]);
+        assert!(fallback.nvrtc_path.is_none());
+        assert!(!fallback.needs_env_override);
+        assert!(fallback
+            .to_variant_runtime_status()
+            .message
+            .contains("Vulkan"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

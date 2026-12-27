@@ -589,6 +589,7 @@ fn query_nvidia_compute_apps() -> HashMap<u32, u64> {
 const INFERENCE_KEYWORDS: &[&str] = &[
     "llama-swap",
     "llama-server",
+    "rustingstrata",
     "whisper-server",
     "sd-server",
     "lemonade",

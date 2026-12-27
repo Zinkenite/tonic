@@ -586,7 +586,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "backendId": { "type": "string", "description": "Backend ID (e.g. llama.cpp, ik_llama.cpp, llama-swap, whisper.cpp, sherpa-onnx)." },
+                    "backendId": { "type": "string", "description": "Backend ID (e.g. llama.cpp, ik_llama.cpp, rustingstrata, llama-swap, whisper.cpp, sherpa-onnx)." },
                     "variantId": { "type": "string", "description": "Installed variant ID." }
                 },
                 "required": ["backendId", "variantId"],
@@ -1296,8 +1296,9 @@ fn apply_model_override_patch(ov: &mut ModelOverride, args: &Value) -> Result<()
         ov.kv_cache_preset = match v.as_str() {
             Some("q8_0") => Some("q8_0".into()),
             Some("q4_0") => Some("q4_0".into()),
+            Some("q2") => Some("q2".into()),
             None if v.is_null() => None,
-            _ => return Err("kvCachePreset must be 'q8_0', 'q4_0', or null".into()),
+            _ => return Err("kvCachePreset must be 'q8_0', 'q4_0', 'q2', or null".into()),
         };
     }
     if let Some(v) = args.get("mmprojPath") {

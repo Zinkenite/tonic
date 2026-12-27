@@ -63,6 +63,7 @@ Configure model scan directories, router host/port, idle unload TTL, Windows sta
 | [**llama-swap**](https://github.com/mostlygeek/llama-swap) | Router | Unified OpenAI & Anthropic proxy | Native x64 |
 | [**llama.cpp**](https://github.com/ggml-org/llama.cpp) | LLM | Chat, completion, vision (`mmproj`), embeddings | CUDA 12.4, CUDA 13.5, ROCm, SYCL, CPU |
 | [**ik_llama.cpp**](https://github.com/Thireus/ik_llama.cpp) | LLM | IQ quantizations & fast CPU+GPU MoE offloading | CUDA 12, CUDA 13, CPU (AVX2) |
+| [**RustingStrata**](https://github.com/RustingStudio/RustingStrata) | LLM | Large MoE GGUF models exceeding VRAM (chat, vision) | Windows x64 (CUDA / Vulkan / HIP) |
 | [**whisper.cpp**](https://github.com/ggml-org/whisper.cpp) | Audio | Speech-to-text transcription | CUDA 12.4, CUDA 11.8, CPU |
 | [**Sherpa-ONNX**](https://github.com/k2-fsa/sherpa-onnx) | Audio | Parakeet, Moonshine, SenseVoice STT & Kokoro/VITS TTS | CUDA 12, CUDA 13, CPU |
 | [**stable-diffusion.cpp**](https://github.com/leejet/stable-diffusion.cpp) | Image | Flux, SDXL, SD3.5 image generation | CUDA 12, Vulkan, CPU |
@@ -155,3 +156,7 @@ Or invoke Tauri directly with `pnpm tauri build`.
 ## License
 
 Tonic is released under the [GNU General Public License v3.0](LICENSE).
+
+### Third-Party Notices
+
+- Uses RustingStrata by Vasyl Trefilov.

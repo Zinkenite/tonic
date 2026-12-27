@@ -97,6 +97,9 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
                 ov.and_then(|o| o.kv_cache_preset.as_deref()),
             ),
             mmproj_path: ov.and_then(|o| o.mmproj_path.clone()),
+            rustingstrata: ov
+                .and_then(|o| o.rustingstrata.as_ref())
+                .and_then(|opts| opts.normalized()),
             detected_mmproj_path: item.detected_mmproj_path.clone(),
             detected_mmproj_size_bytes: item.detected_mmproj_size_bytes,
             available_mmproj_files: item.available_mmproj_files.clone(),
@@ -477,6 +480,7 @@ fn normalize_kv_cache_preset(raw: Option<&str>) -> Option<String> {
     match raw {
         Some("q8_0") => Some("q8_0".to_string()),
         Some("q4_0") => Some("q4_0".to_string()),
+        Some("q2") => Some("q2".to_string()),
         _ => None,
     }
 }

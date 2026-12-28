@@ -23,6 +23,7 @@ export interface RustingStrataOptions {
   mtpDrafts?: number | null;
   pleRows?: RustingStrataPleRows | null;
   arena?: boolean | null;
+  enableWebui?: boolean | null;
 }
 
 export interface RustingStrataCalibrationInfo {

@@ -496,7 +496,9 @@ fn build_rustingstrata_server_cmd(
         parts.push("--addr 127.0.0.1:${PORT}".to_string());
     }
     parts.push(format!("--model \"{}\"", m.file_path));
-    if !extra_args_has_flag(&m.extra_args, &["--no-webui"]) {
+    if strata.and_then(|o| o.enable_webui) != Some(true)
+        && !extra_args_has_flag(&m.extra_args, &["--no-webui"])
+    {
         parts.push("--no-webui".to_string());
     }
     let is_cpu = m.gpu_layers == Some(0);
@@ -2992,9 +2994,11 @@ mod tests {
             mtp_drafts: Some(2),
             ple_rows: Some("ram".into()),
             arena: Some(true),
+            enable_webui: Some(true),
         });
         let tuned_cmd = build_rustingstrata_server_cmd(bin, &tuned, None);
         assert!(tuned_cmd.contains("--gpu"));
+        assert!(!tuned_cmd.contains("--no-webui"));
         assert!(tuned_cmd.contains("--backend vulkan"));
         assert!(tuned_cmd.contains("--kv q2"));
         assert!(tuned_cmd.contains("--kv-host all"));

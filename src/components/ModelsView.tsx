@@ -110,6 +110,7 @@ const EMPTY_FORM: LocalModelFormState = {
   formStrataMtpDrafts: "",
   formStrataPleRows: "",
   formStrataArena: false,
+  formStrataEnableWebui: false,
   formAudioFamily: "",
   formAudioTask: "",
   formAudioComputeBackend: "",

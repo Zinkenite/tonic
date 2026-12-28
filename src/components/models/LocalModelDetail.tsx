@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
+  ExternalLink,
   FolderOpen,
   Info,
   MessageSquare,
@@ -136,6 +138,7 @@ export interface LocalModelFormState {
   formStrataMtpDrafts: string;
   formStrataPleRows: "" | RustingStrataPleRows;
   formStrataArena: boolean;
+  formStrataEnableWebui: boolean;
   formAudioFamily: string;
   formAudioTask: string;
   formAudioComputeBackend: "" | AudioCppComputeBackend;
@@ -242,6 +245,7 @@ export function buildRustingStrataOptionsFromForm(
       : null;
   const pleRows = form.formStrataPleRows || null;
   const arena = form.formStrataArena ? true : null;
+  const enableWebui = form.formStrataEnableWebui ? true : null;
 
   if (
     !gpuBackend &&
@@ -249,7 +253,8 @@ export function buildRustingStrataOptionsFromForm(
     vramMarginMb === null &&
     mtpDrafts === null &&
     !pleRows &&
-    !arena
+    !arena &&
+    !enableWebui
   ) {
     return null;
   }
@@ -260,6 +265,7 @@ export function buildRustingStrataOptionsFromForm(
     ...(mtpDrafts !== null ? { mtpDrafts } : {}),
     ...(pleRows ? { pleRows } : {}),
     ...(arena ? { arena } : {}),
+    ...(enableWebui ? { enableWebui } : {}),
   };
 }
 
@@ -273,7 +279,8 @@ function sameRustingStrataOptions(
     (a?.vramMarginMb ?? null) === (b?.vramMarginMb ?? null) &&
     (a?.mtpDrafts ?? null) === (b?.mtpDrafts ?? null) &&
     (a?.pleRows ?? null) === (b?.pleRows ?? null) &&
-    Boolean(a?.arena) === Boolean(b?.arena)
+    Boolean(a?.arena) === Boolean(b?.arena) &&
+    Boolean(a?.enableWebui) === Boolean(b?.enableWebui)
   );
 }
 
@@ -327,6 +334,7 @@ export function buildFormFromModel(m: LocalModel): LocalModelFormState {
         : "",
     formStrataPleRows: m.rustingstrata?.pleRows ?? "",
     formStrataArena: Boolean(m.rustingstrata?.arena),
+    formStrataEnableWebui: Boolean(m.rustingstrata?.enableWebui),
     formAudioFamily: m.audiocpp?.family ?? "",
     formAudioTask: m.audiocpp?.audioTask ?? "",
     formAudioComputeBackend: m.audiocpp?.computeBackend ?? "",
@@ -471,7 +479,8 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
         form.formStrataVramMarginMb.trim() ||
         form.formStrataMtpDrafts ||
         form.formStrataPleRows ||
-        form.formStrataArena,
+        form.formStrataArena ||
+        form.formStrataEnableWebui,
     ),
   );
   const [audioDefaultsOpen, setAudioDefaultsOpen] = useState(
@@ -548,6 +557,14 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
   const isRustingStrata = form.formBackend === "rustingstrata";
   const isAudioCpp = form.formBackend === "audio.cpp";
+  const routerBaseUrl = routerStatus?.endpointUrl
+    ? routerStatus.endpointUrl.replace(/\/v1\/?$/, "")
+    : routerStatus?.uiUrl
+      ? routerStatus.uiUrl.replace(/\/ui\/?$/, "")
+      : null;
+  const strataWebuiUrl = routerBaseUrl
+    ? `${routerBaseUrl}/upstream/${encodeURIComponent(model.id)}/`
+    : null;
   const isAudioModel =
     isAudioCpp ||
     form.formBackend === "whisper.cpp" ||
@@ -721,6 +738,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
     form.formStrataMtpDrafts !== "",
     form.formStrataPleRows !== "",
     form.formStrataArena,
+    form.formStrataEnableWebui,
   ].filter(Boolean).length;
 
   const audioDefaultsActiveCount = [
@@ -874,6 +892,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       formStrataMtpDrafts: "",
       formStrataPleRows: "",
       formStrataArena: false,
+      formStrataEnableWebui: false,
       formAudioFamily: "",
       formAudioTask: "",
       formAudioComputeBackend: "",
@@ -1052,6 +1071,25 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 >
                   <MessageSquare className="w-3.5 h-3.5" />
                   <span>Chat</span>
+                </button>
+              )}
+
+            {model.backendId === "rustingstrata" &&
+              model.rustingstrata?.enableWebui &&
+              strataWebuiUrl && (
+                <button
+                  type="button"
+                  disabled={!routerStatus?.running || !isRunning}
+                  onClick={() => openUrl(strataWebuiUrl).catch(() => {})}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2738] border border-[#29354d] text-xs font-medium text-[#cfd8e8] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                  title={
+                    routerStatus?.running && isRunning
+                      ? `Open RustingStrata Web UI (${strataWebuiUrl})`
+                      : "Load this model while the router is running to open its Web UI"
+                  }
+                >
+                  <ExternalLink className="w-3.5 h-3.5 text-[#f5b038]" />
+                  <span>Open Web UI</span>
                 </button>
               )}
 
@@ -2081,6 +2119,77 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                             />
                           </span>
                         </button>
+                      </div>
+
+                      <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5 space-y-2.5">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={form.formStrataEnableWebui}
+                          onClick={() =>
+                            patch({
+                              formStrataEnableWebui:
+                                !form.formStrataEnableWebui,
+                            })
+                          }
+                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
+                        >
+                          <div>
+                            <div className="text-xs font-medium text-[#e6ecf5]">
+                              Embedded Web UI
+                            </div>
+                            <p className="text-[11px] text-[#6e798f] mt-0.5">
+                              Serve RustingStrata&apos;s built-in browser UI
+                              (omits{" "}
+                              <span className="font-mono">--no-webui</span>).
+                              Off by default for minimal overhead.
+                            </p>
+                          </div>
+                          <span
+                            className={`w-9 h-5 rounded-full transition-colors p-0.5 flex items-center shrink-0 ${
+                              form.formStrataEnableWebui
+                                ? "bg-[#f5a623]"
+                                : "bg-[#242d3e]"
+                            }`}
+                          >
+                            <span
+                              className={`w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${
+                                form.formStrataEnableWebui
+                                  ? "translate-x-4"
+                                  : "translate-x-0"
+                              }`}
+                            />
+                          </span>
+                        </button>
+                        {form.formStrataEnableWebui && strataWebuiUrl && (
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1b2232] text-[11px]">
+                            <span className="text-[#7c879c] font-mono truncate">
+                              {strataWebuiUrl}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={
+                                !routerStatus?.running ||
+                                !isRunning ||
+                                !model.rustingstrata?.enableWebui
+                              }
+                              onClick={() =>
+                                openUrl(strataWebuiUrl).catch(() => {})
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#161d29] hover:bg-[#1e2738] border border-[#29354d] text-[#cfd8e8] hover:text-[#f5b038] transition-colors cursor-pointer shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={
+                                !model.rustingstrata?.enableWebui
+                                  ? "Save configuration and reload the model first"
+                                  : !routerStatus?.running || !isRunning
+                                    ? "Load the model while the router is running to open its Web UI"
+                                    : "Open RustingStrata Web UI in your browser"
+                              }
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Open in browser</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5 flex items-center justify-between gap-3 flex-wrap">

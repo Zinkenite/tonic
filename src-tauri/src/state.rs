@@ -105,6 +105,8 @@ pub struct RustingStrataOptions {
     pub ple_rows: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arena: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_webui: Option<bool>,
 }
 
 impl RustingStrataOptions {
@@ -130,6 +132,7 @@ impl RustingStrataOptions {
                     _ => None,
                 });
         let arena = self.arena.filter(|&v| v);
+        let enable_webui = self.enable_webui.filter(|&v| v);
 
         if gpu_backend.is_none()
             && kv_host.is_none()
@@ -137,6 +140,7 @@ impl RustingStrataOptions {
             && mtp_drafts.is_none()
             && ple_rows.is_none()
             && arena.is_none()
+            && enable_webui.is_none()
         {
             None
         } else {
@@ -147,6 +151,7 @@ impl RustingStrataOptions {
                 mtp_drafts,
                 ple_rows,
                 arena,
+                enable_webui,
             })
         }
     }

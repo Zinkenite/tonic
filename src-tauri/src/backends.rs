@@ -181,6 +181,39 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         }],
     },
     BackendSpec {
+        id: "betelgeuse",
+        name: "Betelgeuse",
+        category: "llm",
+        subtitle: "MoE & long-context llama.cpp fork with bounded VRAM expert cache and BasinKV",
+        repo: "Betelgeuse-AI/Betelgeuse",
+        license: "MIT",
+        primary_binary: "bel-server.exe",
+        routable: true,
+        runtime_note: Some(
+            "Prebuilt Windows archives target NVIDIA SM86 (RTX 30-series) and GGUF models with CUDA runtime DLLs bundled. Native Inkling safetensors is Linux-only.",
+        ),
+        variants: &[
+            VariantSpec {
+                id: "cuda-12",
+                label: "CUDA 12 (SM86)",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 12.4 Windows x64 build for SM86 GPUs (driver 551.61+) with CUDA runtime DLLs bundled.",
+                asset_pattern: r"^betelgeuse-.*-windows-x86_64-cuda12\.zip$",
+                companion_asset_pattern: None,
+                recommended_vendor: Some("NVIDIA"),
+            },
+            VariantSpec {
+                id: "cuda-13",
+                label: "CUDA 13 (SM86)",
+                runtime_kind: "Native",
+                description: "NVIDIA CUDA 13.5 Windows x64 build for SM86 GPUs (driver 620+) with CUDA runtime DLLs bundled.",
+                asset_pattern: r"^betelgeuse-.*-windows-x86_64-cuda13\.zip$",
+                companion_asset_pattern: None,
+                recommended_vendor: Some("NVIDIA"),
+            },
+        ],
+    },
+    BackendSpec {
         id: "whisper.cpp",
         name: "whisper.cpp",
         category: "stt",
@@ -524,6 +557,36 @@ pub async fn fetch_repo_release(
     Some(info)
 }
 
+fn inspect_betelgeuse_runtime(variant_id: &str) -> VariantRuntimeStatus {
+    let cc = crate::nvidia::compute_capability();
+    let cuda_ver = crate::nvidia::cuda_version();
+    match cc {
+        Some((8, 6)) => {
+            if variant_id == "cuda-13" && cuda_ver.is_some_and(|v| v < 13000) {
+                VariantRuntimeStatus {
+                    level: "warning".to_string(),
+                    message: "NVIDIA SM86 detected, but driver reports CUDA < 13.0. Use CUDA 12 or update NVIDIA driver to 620+.".to_string(),
+                }
+            } else {
+                VariantRuntimeStatus {
+                    level: "ready".to_string(),
+                    message: "NVIDIA SM86 GPU detected — prebuilt Betelgeuse CUDA archive supported (CUDA DLLs bundled).".to_string(),
+                }
+            }
+        }
+        Some((maj, min)) => VariantRuntimeStatus {
+            level: "warning".to_string(),
+            message: format!(
+                "Detected NVIDIA SM{maj}{min}. Upstream Windows Betelgeuse archives target SM86 (RTX 30-series) only; other GPUs may require building from source."
+            ),
+        },
+        None => VariantRuntimeStatus {
+            level: "warning".to_string(),
+            message: "No NVIDIA CUDA GPU detected. Upstream Windows Betelgeuse archives require an NVIDIA SM86 GPU (no CPU/Vulkan build).".to_string(),
+        },
+    }
+}
+
 pub async fn list_backends(
     state: &AppState,
     force_refresh: bool,
@@ -659,25 +722,37 @@ pub async fn list_backends(
             } else if spec.id == "rustingstrata" {
                 let status = crate::llama_swap::inspect_rustingstrata_runtime(state);
                 Some(status.to_variant_runtime_status())
+            } else if spec.id == "betelgeuse" {
+                Some(inspect_betelgeuse_runtime(v.id))
             } else {
                 None
             };
 
-            let cli_caps = if installed && matches!(spec.id, "llama.cpp" | "ik_llama.cpp") {
-                executable_path
-                    .as_deref()
-                    .and_then(|p| probe_binary_cli_caps(state, p))
-            } else if installed && spec.id == "rustingstrata" {
-                Some(BackendCliCaps {
-                    tuning: 0,
-                    supports_fit: false,
-                    supports_fa_value: false,
-                    supports_kv_quant: true,
-                    supports_mmproj: true,
-                })
-            } else {
-                None
-            };
+            let cli_caps =
+                if installed && matches!(spec.id, "llama.cpp" | "ik_llama.cpp" | "betelgeuse") {
+                    executable_path
+                        .as_deref()
+                        .and_then(|p| probe_binary_cli_caps(state, p))
+                        .or_else(|| {
+                            (spec.id == "betelgeuse").then_some(BackendCliCaps {
+                                tuning: 0,
+                                supports_fit: true,
+                                supports_fa_value: true,
+                                supports_kv_quant: true,
+                                supports_mmproj: true,
+                            })
+                        })
+                } else if installed && spec.id == "rustingstrata" {
+                    Some(BackendCliCaps {
+                        tuning: 0,
+                        supports_fit: false,
+                        supports_fa_value: false,
+                        supports_kv_quant: true,
+                        supports_mmproj: true,
+                    })
+                } else {
+                    None
+                };
 
             variants.push(BackendVariantView {
                 id: v.id.to_string(),
@@ -1788,6 +1863,43 @@ mod tests {
         assert!(!re_cpu.is_match("audio-v0.9.9-lib-windows-x64-cpu-portable.zip"));
         assert!(!re_cpu.is_match("audio-v0.9.9-bin-ubuntu-x64-cpu-portable.tar.gz"));
         assert!(cpu.companion_asset_pattern.is_none());
+    }
+
+    #[test]
+    fn betelgeuse_variants_match_windows_cuda_zips() {
+        let spec = BACKEND_CATALOG
+            .iter()
+            .find(|b| b.id == "betelgeuse")
+            .expect("betelgeuse backend spec");
+        assert!(spec.routable);
+        assert_eq!(spec.category, "llm");
+        assert_eq!(spec.primary_binary, "bel-server.exe");
+
+        let cuda12 = spec
+            .variants
+            .iter()
+            .find(|v| v.id == "cuda-12")
+            .expect("betelgeuse cuda-12 variant");
+        let re12 = Regex::new(cuda12.asset_pattern).expect("valid cuda-12 regex");
+        assert!(re12.is_match("betelgeuse-0.10.1-windows-x86_64-cuda12.zip"));
+        assert!(re12.is_match("betelgeuse-0.10.0-windows-x86_64-cuda12.zip"));
+        assert!(!re12.is_match("betelgeuse-0.10.1-windows-x86_64-cuda13.zip"));
+        assert!(!re12.is_match("betelgeuse-0.10.1-linux-x86_64-cuda13.tar.gz"));
+        assert!(!re12.is_match("betelgeuse-feed-windows-x86_64.json"));
+        assert!(!re12.is_match("install.ps1"));
+        assert!(cuda12.companion_asset_pattern.is_none());
+
+        let cuda13 = spec
+            .variants
+            .iter()
+            .find(|v| v.id == "cuda-13")
+            .expect("betelgeuse cuda-13 variant");
+        let re13 = Regex::new(cuda13.asset_pattern).expect("valid cuda-13 regex");
+        assert!(re13.is_match("betelgeuse-0.10.1-windows-x86_64-cuda13.zip"));
+        assert!(!re13.is_match("betelgeuse-0.10.1-windows-x86_64-cuda12.zip"));
+        assert!(!re13.is_match("betelgeuse-0.10.1-linux-x86_64-cuda13.tar.gz"));
+        assert!(!re13.is_match("betelgeuse-0.10.1-windows-arm64-cuda13.zip"));
+        assert!(cuda13.companion_asset_pattern.is_none());
     }
 
     #[test]

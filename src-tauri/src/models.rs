@@ -17,6 +17,16 @@ pub struct MmprojCandidate {
     pub size_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftCandidate {
+    pub path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    /// "dflash2" | "solospec" | "draft"
+    pub kind: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalModel {
@@ -40,6 +50,8 @@ pub struct LocalModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustingstrata: Option<crate::state::RustingStrataOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub betelgeuse: Option<crate::state::BetelgeuseOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audiocpp: Option<crate::state::AudioCppOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_audio_family: Option<String>,
@@ -50,6 +62,12 @@ pub struct LocalModel {
     pub detected_mmproj_path: Option<String>,
     pub detected_mmproj_size_bytes: u64,
     pub available_mmproj_files: Vec<MmprojCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_draft_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_draft_kind: Option<String>,
+    #[serde(default)]
+    pub available_draft_files: Vec<DraftCandidate>,
     pub gguf_meta: Option<crate::capabilities::GgufMemoryMeta>,
     pub extra_args: String,
     pub ttl_secs: Option<u32>,

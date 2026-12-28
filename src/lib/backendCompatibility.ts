@@ -109,6 +109,7 @@ export function isBackendCompatibleWithModel(
       return !isAudioCppGguf && !isKnownLlmGguf;
     case "llama.cpp":
     case "ik_llama.cpp":
+    case "betelgeuse":
       return format === "GGUF" && !isAudioCppGguf && !isDiffusionGguf;
     case "rustingstrata":
       if (format !== "GGUF" || isAudioCppGguf || isDiffusionGguf) return false;
@@ -117,6 +118,23 @@ export function isBackendCompatibleWithModel(
     default:
       return true;
   }
+}
+
+export function getBetelgeuseSupportTier(
+  model: Pick<LocalModel, "name" | "filePath">,
+): "qwen4" | "glimmer" | "generic" {
+  const lower = `${model.name} ${model.filePath}`.toLowerCase();
+  if (
+    lower.includes("glimmer") ||
+    lower.includes("fq4-g256") ||
+    lower.includes("fq4_g256")
+  ) {
+    return "glimmer";
+  }
+  if (lower.includes("qwen4")) {
+    return "qwen4";
+  }
+  return "generic";
 }
 
 export function getCompatibleBackendSelectOptions(

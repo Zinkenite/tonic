@@ -11,7 +11,7 @@ Tonic separates **inference runtimes** (`src-tauri/src/backends.rs`) from **mode
 - **Release selection:** `fetch_repo_release` fetches the 10 most recent GitHub releases and picks the newest release containing at least one asset matching any configured variant regex (falling back to the first release with `"win"` in an asset name).
 - **Archive formats & direct executables:** `extract_archive_with_progress` in `archives.rs` supports `.zip`, `.tar.bz2`/`.tbz2`, and `.tar.gz`/`.tgz`. `stage_downloaded_asset` in `backends.rs` also stages direct `.exe` release assets (such as `rustingstrata-windows-x86_64.exe`) as `spec.primary_binary`.
 - **Routable vs. non-routable backends:**
-  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `rustingstrata`, `whisper.cpp`, `sherpa-onnx`, `audio.cpp`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
+  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `rustingstrata`, `betelgeuse`, `whisper.cpp`, `sherpa-onnx`, `audio.cpp`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
   - `routable: false` (`llama-swap` itself, or any future library/CLI runtime) means models assigned to that backend are **not** emitted into `llama-swap-config.yaml` unless the user sets a per-model `customCmd` or switches the model to a `CustomBackend`.
 
 ### Variant selection
@@ -26,7 +26,7 @@ The [GGUF directory reader](../../src-tauri/src/capabilities/tensors.rs) records
 
 ## Local Model Scanning & Model ID Stability
 
-`scan_local_models` (`src-tauri/src/inventory.rs`) walks `settings.models_dir` followed by `settings.extra_model_dirs` (`max_depth(6)`, `follow_links(false)`), skipping partial downloads and private `.tonic-` staging directories. File metadata, GGUF memory headers, and sibling `mmproj*.gguf` projector pairings (matched by filename prefix or single-family directory) are cached for up to 60 seconds. Overrides and backend availability are resolved on each read. Explicit refresh, library path changes, download completion and deletion refresh discovery. Duplicate IDs are logged.
+`scan_local_models` (`src-tauri/src/inventory.rs`) walks `settings.models_dir` followed by `settings.extra_model_dirs` (`max_depth(6)`, `follow_links(false)`), skipping partial downloads and private `.tonic-` staging directories. File metadata, GGUF memory headers, sibling `mmproj*.gguf` projector pairings (matched by filename prefix or single-family directory), and Betelgeuse speculative draft pairings (`*dflash*`, `*solospec*`, `*sagittarius*` in sibling or `drafts/` directories) are cached for up to 60 seconds. Overrides and backend availability are resolved on each read. Explicit refresh, library path changes, download completion and deletion refresh discovery. Duplicate IDs are logged.
 
 
 | Detected format | Matching rule | Default backend | Default task |

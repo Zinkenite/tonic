@@ -105,6 +105,8 @@ pub struct RustingStrataOptions {
     pub ple_rows: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arena: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_webui: Option<bool>,
 }
 
 impl RustingStrataOptions {
@@ -130,6 +132,7 @@ impl RustingStrataOptions {
                     _ => None,
                 });
         let arena = self.arena.filter(|&v| v);
+        let enable_webui = self.enable_webui.filter(|&v| v);
 
         if gpu_backend.is_none()
             && kv_host.is_none()
@@ -137,6 +140,7 @@ impl RustingStrataOptions {
             && mtp_drafts.is_none()
             && ple_rows.is_none()
             && arena.is_none()
+            && enable_webui.is_none()
         {
             None
         } else {
@@ -147,6 +151,103 @@ impl RustingStrataOptions {
                 mtp_drafts,
                 ple_rows,
                 arena,
+                enable_webui,
+            })
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BetelgeuseOptions {
+    /// "qwen4-fast" | "qwen4-basinkv" | "glimmer" | "generic" (None = Auto)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Bounded GPU expert cache size in MiB (None = Auto from detected GPU VRAM)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_mib: Option<u32>,
+    /// Share of MoE cache misses computed on CPU (0.0..=1.0)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moe_cache_cpu_share: Option<f32>,
+    /// Host-backed BasinKV cache size in MiB (e.g. 256)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_host_mib: Option<u32>,
+    /// Muse-Glimmer packed engine mode: "base" | "da2" | "agent" | "solo"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub glimmer_mode: Option<String>,
+    /// Speculative draft/adapter GGUF path: None = auto-pair, Some("") = disabled, Some(path) = explicit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_path: Option<String>,
+    /// Qwen4 PLE shard path: None = auto-detect sibling 00002-of-00002, Some("") = disabled, Some(path) = explicit
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_path: Option<String>,
+    /// Phase-aware prefill ubatch size (e.g. 2048, 4096, 8192)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_ubatch: Option<u32>,
+    /// Minimum tokens threshold before switching prefill phase (e.g. 4096 or 32768)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_min_tokens: Option<u32>,
+    /// Opt-in embedded /betelgeuse web dashboard (default false -> passes --no-webui)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_dashboard: Option<bool>,
+}
+
+impl BetelgeuseOptions {
+    pub fn normalized(&self) -> Option<Self> {
+        let profile =
+            self.profile
+                .as_deref()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "qwen4-fast" => Some("qwen4-fast".to_string()),
+                    "qwen4-basinkv" => Some("qwen4-basinkv".to_string()),
+                    "glimmer" => Some("glimmer".to_string()),
+                    "generic" => Some("generic".to_string()),
+                    _ => None,
+                });
+        let moe_cache_mib = self.moe_cache_mib;
+        let moe_cache_cpu_share = self
+            .moe_cache_cpu_share
+            .filter(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        let kv_host_mib = self.kv_host_mib.filter(|&v| v > 0);
+        let glimmer_mode = self.glimmer_mode.as_deref().and_then(|s| {
+            match s.trim().to_ascii_lowercase().as_str() {
+                "base" => Some("base".to_string()),
+                "da2" => Some("da2".to_string()),
+                "agent" => Some("agent".to_string()),
+                "solo" => Some("solo".to_string()),
+                _ => None,
+            }
+        });
+        let draft_path = self.draft_path.as_deref().map(|s| s.trim().to_string());
+        let ple_path = self.ple_path.as_deref().map(|s| s.trim().to_string());
+        let prefill_ubatch = self.prefill_ubatch.filter(|&v| v > 0);
+        let prefill_min_tokens = self.prefill_min_tokens.filter(|&v| v > 0);
+        let enable_dashboard = self.enable_dashboard.filter(|&v| v);
+
+        if profile.is_none()
+            && moe_cache_mib.is_none()
+            && moe_cache_cpu_share.is_none()
+            && kv_host_mib.is_none()
+            && glimmer_mode.is_none()
+            && draft_path.is_none()
+            && ple_path.is_none()
+            && prefill_ubatch.is_none()
+            && prefill_min_tokens.is_none()
+            && enable_dashboard.is_none()
+        {
+            None
+        } else {
+            Some(Self {
+                profile,
+                moe_cache_mib,
+                moe_cache_cpu_share,
+                kv_host_mib,
+                glimmer_mode,
+                draft_path,
+                ple_path,
+                prefill_ubatch,
+                prefill_min_tokens,
+                enable_dashboard,
             })
         }
     }
@@ -255,6 +356,8 @@ pub struct ModelOverride {
     pub mmproj_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustingstrata: Option<RustingStrataOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub betelgeuse: Option<BetelgeuseOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audiocpp: Option<AudioCppOptions>,
 }

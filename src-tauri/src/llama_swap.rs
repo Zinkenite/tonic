@@ -327,6 +327,12 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                     env,
                 )
             }
+            "betelgeuse" => (
+                build_betelgeuse_server_cmd(&bin_path, &m),
+                None,
+                Some("/health".to_string()),
+                Vec::new(),
+            ),
             "whisper.cpp" => (
                 build_whisper_server_cmd(&bin_path, &m.file_path, &m.extra_args),
                 None,
@@ -496,7 +502,9 @@ fn build_rustingstrata_server_cmd(
         parts.push("--addr 127.0.0.1:${PORT}".to_string());
     }
     parts.push(format!("--model \"{}\"", m.file_path));
-    if !extra_args_has_flag(&m.extra_args, &["--no-webui"]) {
+    if strata.and_then(|o| o.enable_webui) != Some(true)
+        && !extra_args_has_flag(&m.extra_args, &["--no-webui"])
+    {
         parts.push("--no-webui".to_string());
     }
     let is_cpu = m.gpu_layers == Some(0);
@@ -581,6 +589,437 @@ fn build_rustingstrata_server_cmd(
             }
         }
     }
+    if !m.extra_args.trim().is_empty() {
+        parts.push(m.extra_args.trim().to_string());
+    }
+    parts.join(" ")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BetelgeuseAutoPlan {
+    profile: &'static str,
+    moe_cache_mib: u32,
+    threads: usize,
+    glimmer_mode: &'static str,
+}
+
+fn detect_physical_cores() -> usize {
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        sysinfo::System::new()
+            .physical_core_count()
+            .filter(|&c| c > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).max(1))
+                    .unwrap_or(4)
+            })
+    })
+}
+
+fn compute_betelgeuse_auto_plan(
+    model_name: &str,
+    file_path: &str,
+    vram_mib: Option<u32>,
+    physical_cores: usize,
+    requested_ctx: Option<u32>,
+    detected_draft_kind: Option<&str>,
+    explicit_profile: Option<&str>,
+) -> BetelgeuseAutoPlan {
+    let lower = format!("{model_name} {file_path}").to_ascii_lowercase();
+    let profile = match explicit_profile {
+        Some("qwen4-fast") => "qwen4-fast",
+        Some("qwen4-basinkv") => "qwen4-basinkv",
+        Some("glimmer") => "glimmer",
+        Some("generic") => "generic",
+        _ => {
+            if lower.contains("glimmer") || lower.contains("fq4-g256") || lower.contains("fq4_g256")
+            {
+                "glimmer"
+            } else if lower.contains("qwen4") {
+                if requested_ctx.unwrap_or(0) > 32768 {
+                    "qwen4-basinkv"
+                } else {
+                    "qwen4-fast"
+                }
+            } else {
+                "generic"
+            }
+        }
+    };
+
+    // Mirrors Betelgeuse tools/ux/betelgeuse.py::auto_config()
+    let weights_est: u32 = if lower.contains("ud-iq4_xs") {
+        8000
+    } else if lower.contains("gsq") {
+        6100
+    } else {
+        7000
+    };
+    let moe_cache_mib = match vram_mib.filter(|&v| v > 0) {
+        Some(v) => (v.saturating_sub(weights_est + 1536) / 256 * 256).min(4096),
+        None => 2800,
+    };
+
+    // Mirrors Betelgeuse tools/ux/betelgeuse.py::choose_threads()
+    let threads = if physical_cores > 1 {
+        (physical_cores - 1).clamp(1, 8)
+    } else {
+        1
+    };
+
+    let glimmer_mode = match detected_draft_kind {
+        Some("dflash2") => "agent",
+        Some("solospec") => "solo",
+        _ => "base",
+    };
+
+    BetelgeuseAutoPlan {
+        profile,
+        moe_cache_mib,
+        threads,
+        glimmer_mode,
+    }
+}
+
+fn resolve_effective_draft(
+    override_path: Option<&str>,
+    detected_path: Option<&str>,
+    detected_kind: Option<&str>,
+    available: &[crate::models::DraftCandidate],
+) -> Option<(String, String)> {
+    match override_path {
+        Some("") => None,
+        Some(explicit) => {
+            let trimmed = explicit.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let kind = available
+                .iter()
+                .find(|c| c.path.eq_ignore_ascii_case(trimmed))
+                .map(|c| c.kind.clone())
+                .unwrap_or_else(|| {
+                    let lower = trimmed.to_ascii_lowercase();
+                    if lower.contains("solospec") {
+                        "solospec".to_string()
+                    } else {
+                        "dflash2".to_string()
+                    }
+                });
+            Some((trimmed.to_string(), kind))
+        }
+        None => detected_path.map(|p| {
+            (
+                p.to_string(),
+                detected_kind.unwrap_or("dflash2").to_string(),
+            )
+        }),
+    }
+}
+
+fn resolve_effective_ple(override_path: Option<&str>, model_file_path: &str) -> Option<String> {
+    match override_path {
+        Some("") => None,
+        Some(explicit) => {
+            let trimmed = explicit.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        }
+        None => {
+            let model_path = Path::new(model_file_path);
+            let fname = model_path.file_name()?.to_str()?;
+            if !fname.contains("00001-of-00002") {
+                return None;
+            }
+            let sibling_name = fname.replace("00001-of-00002", "00002-of-00002");
+            let sibling = model_path.with_file_name(sibling_name);
+            sibling
+                .is_file()
+                .then(|| sibling.to_string_lossy().into_owned())
+        }
+    }
+}
+
+fn build_betelgeuse_server_cmd(bin_path: &str, m: &crate::models::LocalModel) -> String {
+    let vram_mib = crate::nvidia::primary_vram_mib();
+    let physical_cores = detect_physical_cores();
+    build_betelgeuse_server_cmd_with_hw(bin_path, m, vram_mib, physical_cores)
+}
+
+fn build_betelgeuse_server_cmd_with_hw(
+    bin_path: &str,
+    m: &crate::models::LocalModel,
+    vram_mib: Option<u32>,
+    physical_cores: usize,
+) -> String {
+    let opts = m.betelgeuse.as_ref();
+    let effective_draft = resolve_effective_draft(
+        opts.and_then(|o| o.draft_path.as_deref()),
+        m.detected_draft_path.as_deref(),
+        m.detected_draft_kind.as_deref(),
+        &m.available_draft_files,
+    );
+    let effective_draft_kind = effective_draft.as_ref().map(|(_, k)| k.as_str());
+    let plan = compute_betelgeuse_auto_plan(
+        &m.name,
+        &m.file_path,
+        vram_mib,
+        physical_cores,
+        m.ctx_size,
+        effective_draft_kind,
+        opts.and_then(|o| o.profile.as_deref()),
+    );
+
+    let mut parts = vec![format!("\"{}\"", bin_path)];
+    if !extra_args_has_flag(&m.extra_args, &["--host"]) {
+        parts.push("--host 127.0.0.1".to_string());
+    }
+    parts.push("--port ${PORT}".to_string());
+    parts.push(format!("-m \"{}\"", m.file_path));
+
+    if opts.and_then(|o| o.enable_dashboard) != Some(true)
+        && !extra_args_has_flag(&m.extra_args, &["--no-webui", "--webui"])
+    {
+        parts.push("--no-webui".to_string());
+    }
+
+    match plan.profile {
+        "qwen4-fast" | "qwen4-basinkv" => {
+            let is_basinkv = plan.profile == "qwen4-basinkv";
+            let effective_ctx = m.ctx_size.unwrap_or(if is_basinkv { 65536 } else { 16384 });
+            if !extra_args_has_flag(&m.extra_args, &["-c", "--ctx-size"]) {
+                parts.push(format!("-c {effective_ctx}"));
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-t", "--threads"]) {
+                parts.push(format!("-t {}", plan.threads));
+            }
+            let slots = m.parallel_slots.filter(|&n| n > 0).unwrap_or(1);
+            if !extra_args_has_flag(&m.extra_args, &["-np", "--parallel"]) {
+                parts.push(format!("--parallel {slots}"));
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-b", "--batch-size"]) {
+                parts.push("-b 512".to_string());
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-ub", "--ubatch-size"]) {
+                parts.push("-ub 512".to_string());
+            }
+            let ngl = m.gpu_layers.unwrap_or(99);
+            if !extra_args_has_flag(&m.extra_args, &["-ngl", "--gpu-layers", "--n-gpu-layers"]) {
+                parts.push(format!("-ngl {ngl}"));
+            }
+            // Betelgeuse Qwen4 MoE/BasinKV profiles require --fit off so llama.cpp auto-fit
+            // does not override explicit MoE placement and bounded expert cache sizing.
+            if !extra_args_has_flag(&m.extra_args, &["--fit", "-fit"]) {
+                parts.push("--fit off".to_string());
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-fa", "--flash-attn"]) {
+                parts.push("-fa on".to_string());
+            }
+            let kv_default = if is_basinkv { "nvfp4" } else { "q4_0" };
+            let kv = m
+                .kv_cache_preset
+                .as_deref()
+                .filter(|v| matches!(*v, "nvfp4" | "q8_0" | "q4_0"))
+                .unwrap_or(kv_default);
+            if !extra_args_has_flag(&m.extra_args, &["-ctk", "--cache-type-k"]) {
+                parts.push(format!("-ctk {kv}"));
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-ctv", "--cache-type-v"]) {
+                parts.push(format!("-ctv {kv}"));
+            }
+            let kv_host = opts
+                .and_then(|o| o.kv_host_mib)
+                .or_else(|| (is_basinkv || kv == "nvfp4").then_some(256));
+            if let Some(host_mib) = kv_host {
+                if !extra_args_has_flag(&m.extra_args, &["--kv-host-mib"]) {
+                    parts.push(format!("--kv-host-mib {host_mib}"));
+                }
+            }
+            if !extra_args_has_flag(&m.extra_args, &["--n-cpu-moe", "-ncmoe", "-cmoe"]) {
+                parts.push("--n-cpu-moe 25".to_string());
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-ot", "--override-tensor"]) {
+                parts.push(
+                    "-ot \"blk\\.25\\.ffn_(up|down)_exps\\.weight=CPU,per_layer_token_embd\\.weight=CPU\""
+                        .to_string(),
+                );
+            }
+            let moe_cache = opts
+                .and_then(|o| o.moe_cache_mib)
+                .unwrap_or(plan.moe_cache_mib);
+            if moe_cache > 0 && !extra_args_has_flag(&m.extra_args, &["--moe-cache-mib"]) {
+                parts.push(format!("--moe-cache-mib {moe_cache}"));
+            }
+            let cpu_share = opts.and_then(|o| o.moe_cache_cpu_share).unwrap_or(0.0);
+            if !extra_args_has_flag(&m.extra_args, &["--moe-cache-cpu-share"]) {
+                if cpu_share == 0.0 {
+                    parts.push("--moe-cache-cpu-share 0".to_string());
+                } else {
+                    parts.push(format!("--moe-cache-cpu-share {cpu_share:.2}"));
+                }
+            }
+            if !extra_args_has_flag(&m.extra_args, &["--load-mode", "-lm"]) {
+                parts.push("--load-mode none".to_string());
+            }
+            if !extra_args_has_flag(&m.extra_args, &["--lazy-mode"]) {
+                parts.push("--lazy-mode on".to_string());
+            }
+            if !extra_args_has_flag(&m.extra_args, &["--cache-ram"]) {
+                parts.push("--cache-ram 0".to_string());
+            }
+            if !extra_args_has_flag(&m.extra_args, &["--no-warmup"]) {
+                parts.push("--no-warmup".to_string());
+            }
+
+            let prefill_min = opts.and_then(|o| o.prefill_min_tokens).unwrap_or(
+                if is_basinkv && effective_ctx > 32768 {
+                    32768
+                } else {
+                    4096
+                },
+            );
+            if !extra_args_has_flag(&m.extra_args, &["--prefill-min-tokens"]) {
+                parts.push(format!("--prefill-min-tokens {prefill_min}"));
+            }
+            let prefill_ubatch = opts
+                .and_then(|o| o.prefill_ubatch)
+                .or_else(|| (!(is_basinkv && effective_ctx > 32768)).then_some(2048));
+            if let Some(ub) = prefill_ubatch {
+                if !extra_args_has_flag(&m.extra_args, &["--prefill-ubatch"]) {
+                    parts.push(format!("--prefill-ubatch {ub}"));
+                }
+            }
+
+            if !extra_args_has_flag(&m.extra_args, &["--ple"]) {
+                if let Some(ple) =
+                    resolve_effective_ple(opts.and_then(|o| o.ple_path.as_deref()), &m.file_path)
+                {
+                    parts.push(format!("--ple \"{}\"", ple));
+                }
+            }
+
+            if let Some((draft_path, _)) = effective_draft.as_ref() {
+                if Path::new(draft_path).is_file()
+                    && !extra_args_has_flag(&m.extra_args, &["--spec-type", "-md", "--model-draft"])
+                {
+                    parts.push(format!(
+                        "--spec-type draft-dflash2 -md \"{draft_path}\" -ngld 99 -ctkd bf16 -ctvd bf16 --spec-draft-n-ubatch 64 --spec-draft-n-max 7 --spec-draft-n-min 1 --spec-draft-p-min 0 --spec-draft-adaptive --spec-verify batched"
+                    ));
+                }
+            }
+        }
+        "glimmer" => {
+            let effective_ctx = m.ctx_size.unwrap_or(262144);
+            if !extra_args_has_flag(&m.extra_args, &["-c", "--ctx-size"]) {
+                parts.push(format!("-c {effective_ctx}"));
+            }
+            let slots = m.parallel_slots.filter(|&n| n > 0).unwrap_or(1);
+            if !extra_args_has_flag(&m.extra_args, &["-np", "--parallel"]) {
+                parts.push(format!("--parallel {slots}"));
+            }
+            let mode = opts
+                .and_then(|o| o.glimmer_mode.as_deref())
+                .unwrap_or(plan.glimmer_mode);
+            if !extra_args_has_flag(&m.extra_args, &["--glimmer-mode"]) {
+                parts.push(format!("--glimmer-mode {mode}"));
+            }
+            if let Some((draft_path, _)) = effective_draft.as_ref() {
+                if Path::new(draft_path).is_file() {
+                    if mode == "solo" {
+                        if !extra_args_has_flag(&m.extra_args, &["--glimmer-solo"]) {
+                            parts.push(format!("--glimmer-solo \"{draft_path}\""));
+                        }
+                    } else if matches!(mode, "agent" | "da2")
+                        && !extra_args_has_flag(&m.extra_args, &["--glimmer-draft"])
+                    {
+                        parts.push(format!("--glimmer-draft \"{draft_path}\""));
+                    }
+                }
+            }
+            // Per Betelgeuse glimmer-server docs, --mmproj is incompatible with --glimmer-mode solo
+            if mode != "solo" {
+                if let Some(mmproj) = crate::inventory::resolve_effective_mmproj(
+                    m.mmproj_path.as_deref(),
+                    m.detected_mmproj_path.as_deref(),
+                ) {
+                    if Path::new(mmproj).is_file()
+                        && !extra_args_has_flag(&m.extra_args, &["--mmproj"])
+                    {
+                        parts.push(format!("--mmproj \"{}\"", mmproj));
+                    }
+                }
+            }
+        }
+        _ => {
+            if let Some(slots) = m.parallel_slots.filter(|&n| n > 0) {
+                if !extra_args_has_flag(&m.extra_args, &["-np", "--parallel"]) {
+                    parts.push(format!("--parallel {slots}"));
+                }
+            }
+            if let Some(ctx) = m.ctx_size {
+                if !extra_args_has_flag(&m.extra_args, &["-c", "--ctx-size"]) {
+                    parts.push(format!("-c {ctx}"));
+                }
+            }
+            if !extra_args_has_flag(&m.extra_args, &["-t", "--threads"]) {
+                parts.push(format!("-t {}", plan.threads));
+            }
+            let explicit_moe_cache = opts.and_then(|o| o.moe_cache_mib);
+            if let Some(ngl) = m.gpu_layers {
+                if !extra_args_has_flag(&m.extra_args, &["-ngl", "--gpu-layers", "--n-gpu-layers"])
+                {
+                    parts.push(format!("-ngl {ngl}"));
+                }
+            } else if (m.gpu_fit_mode == "off" || explicit_moe_cache.is_some())
+                && !extra_args_has_flag(&m.extra_args, &["--fit", "-fit"])
+            {
+                parts.push("--fit off".to_string());
+            }
+            if let Some(kv) = m
+                .kv_cache_preset
+                .as_deref()
+                .filter(|v| matches!(*v, "nvfp4" | "q8_0" | "q4_0"))
+            {
+                if !extra_args_has_flag(&m.extra_args, &["-fa", "--flash-attn"]) {
+                    parts.push("-fa on".to_string());
+                }
+                if !extra_args_has_flag(&m.extra_args, &["-ctk", "--cache-type-k"]) {
+                    parts.push(format!("-ctk {kv}"));
+                }
+                if !extra_args_has_flag(&m.extra_args, &["-ctv", "--cache-type-v"]) {
+                    parts.push(format!("-ctv {kv}"));
+                }
+            }
+            if let Some(host_mib) = opts.and_then(|o| o.kv_host_mib) {
+                if !extra_args_has_flag(&m.extra_args, &["--kv-host-mib"]) {
+                    parts.push(format!("--kv-host-mib {host_mib}"));
+                }
+            }
+            if let Some(moe_cache) = explicit_moe_cache.filter(|&v| v > 0) {
+                if !extra_args_has_flag(&m.extra_args, &["--moe-cache-mib"]) {
+                    parts.push(format!("--moe-cache-mib {moe_cache}"));
+                }
+            }
+            if let Some(cpu_share) = opts.and_then(|o| o.moe_cache_cpu_share) {
+                if !extra_args_has_flag(&m.extra_args, &["--moe-cache-cpu-share"]) {
+                    parts.push(format!("--moe-cache-cpu-share {cpu_share:.2}"));
+                }
+            }
+            if let Some(mmproj) = crate::inventory::resolve_effective_mmproj(
+                m.mmproj_path.as_deref(),
+                m.detected_mmproj_path.as_deref(),
+            ) {
+                if Path::new(mmproj).is_file() && !extra_args_has_flag(&m.extra_args, &["--mmproj"])
+                {
+                    parts.push(format!("--mmproj \"{}\"", mmproj));
+                }
+            }
+            if m.task == "embed" && !extra_args_has_flag(&m.extra_args, &["--embedding"]) {
+                parts.push("--embedding".to_string());
+            }
+        }
+    }
+
     if !m.extra_args.trim().is_empty() {
         parts.push(m.extra_args.trim().to_string());
     }
@@ -2848,6 +3287,7 @@ mod tests {
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
             rustingstrata: None,
+            betelgeuse: None,
             audiocpp: None,
             detected_audio_family: None,
             detected_audio_task: None,
@@ -2855,6 +3295,9 @@ mod tests {
             detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
             detected_mmproj_size_bytes: 4,
             available_mmproj_files: Vec::new(),
+            detected_draft_path: None,
+            detected_draft_kind: None,
+            available_draft_files: Vec::new(),
             gguf_meta: None,
             extra_args: String::new(),
             ttl_secs: None,
@@ -2935,6 +3378,7 @@ mod tests {
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
             rustingstrata: None,
+            betelgeuse: None,
             audiocpp: None,
             detected_audio_family: None,
             detected_audio_task: None,
@@ -2942,6 +3386,9 @@ mod tests {
             detected_mmproj_path: Some(tmp.to_string_lossy().into_owned()),
             detected_mmproj_size_bytes: 4,
             available_mmproj_files: Vec::new(),
+            detected_draft_path: None,
+            detected_draft_kind: None,
+            available_draft_files: Vec::new(),
             gguf_meta: None,
             extra_args: String::new(),
             ttl_secs: None,
@@ -2992,9 +3439,11 @@ mod tests {
             mtp_drafts: Some(2),
             ple_rows: Some("ram".into()),
             arena: Some(true),
+            enable_webui: Some(true),
         });
         let tuned_cmd = build_rustingstrata_server_cmd(bin, &tuned, None);
         assert!(tuned_cmd.contains("--gpu"));
+        assert!(!tuned_cmd.contains("--no-webui"));
         assert!(tuned_cmd.contains("--backend vulkan"));
         assert!(tuned_cmd.contains("--kv q2"));
         assert!(tuned_cmd.contains("--kv-host all"));
@@ -3044,6 +3493,7 @@ mod tests {
             kv_cache_preset: None,
             mmproj_path: None,
             rustingstrata: None,
+            betelgeuse: None,
             audiocpp: Some(crate::state::AudioCppOptions {
                 family: None,
                 audio_task: None,
@@ -3061,6 +3511,9 @@ mod tests {
             detected_mmproj_path: None,
             detected_mmproj_size_bytes: 0,
             available_mmproj_files: Vec::new(),
+            detected_draft_path: None,
+            detected_draft_kind: None,
+            available_draft_files: Vec::new(),
             gguf_meta: None,
             extra_args: String::new(),
             ttl_secs: None,
@@ -3274,5 +3727,146 @@ mod tests {
             .contains("Vulkan"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_betelgeuse_server_cmd_for_qwen4_basinkv_glimmer_and_generic() {
+        let dir = tempfile::tempdir().unwrap();
+        let shard1 = dir
+            .path()
+            .join("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf");
+        let shard2 = dir
+            .path()
+            .join("Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf");
+        let draft = dir.path().join("Qwen4-35B-A3B-DFlash2-MXFP4.gguf");
+        let glimmer_target = dir.path().join("Muse-Glimmer-1.5-30B-FQ4-G256.gguf");
+        let glimmer_draft = dir.path().join("Muse-Glimmer-DFlash-mix.gguf");
+        let glimmer_solo = dir.path().join("Muse-Glimmer-SoloSpec-F16.gguf");
+        let mmproj = dir.path().join("mmproj-f16.gguf");
+        for p in [
+            &shard1,
+            &shard2,
+            &draft,
+            &glimmer_target,
+            &glimmer_draft,
+            &glimmer_solo,
+            &mmproj,
+        ] {
+            fs::write(p, b"stub").unwrap();
+        }
+
+        let bin = "C:\\Program Files\\Tonic\\backends\\betelgeuse\\cuda-12\\bel-server.exe";
+
+        // 1. Qwen4 Auto on 12 GiB SM86 (12288 MiB) & 6 physical cores -> FAST profile, --fit off, auto moe-cache 2560
+        let qwen4 = crate::models::LocalModel {
+            id: "Qwen4-35B-A3B-UD-IQ4_XS".into(),
+            name: "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002".into(),
+            file_path: shard1.to_string_lossy().into_owned(),
+            size_bytes: 20_000_000_000,
+            backend_id: "betelgeuse".into(),
+            task: "chat".into(),
+            quantization: Some("IQ4_XS".into()),
+            format: "GGUF".into(),
+            source_dir: dir.path().to_string_lossy().into_owned(),
+            favorite: false,
+            variant_id: None,
+            parallel_slots: None,
+            ctx_size: None,
+            gpu_layers: None,
+            gpu_fit_mode: "auto".into(),
+            kv_cache_preset: None,
+            mmproj_path: None,
+            rustingstrata: None,
+            betelgeuse: None,
+            audiocpp: None,
+            detected_audio_family: None,
+            detected_audio_task: None,
+            detected_audio_variant: None,
+            detected_mmproj_path: None,
+            detected_mmproj_size_bytes: 0,
+            available_mmproj_files: Vec::new(),
+            detected_draft_path: Some(draft.to_string_lossy().into_owned()),
+            detected_draft_kind: Some("dflash2".into()),
+            available_draft_files: Vec::new(),
+            gguf_meta: None,
+            extra_args: String::new(),
+            ttl_secs: None,
+            custom_cmd: None,
+            concurrency: "auto".into(),
+            preload_on_start: false,
+            has_installed_backend: true,
+            routable: true,
+            backend_note: None,
+        };
+
+        let fast_cmd = build_betelgeuse_server_cmd_with_hw(bin, &qwen4, Some(12288), 6);
+        assert!(fast_cmd.starts_with(&format!("\"{}\" --host 127.0.0.1 --port ${{PORT}}", bin)));
+        assert!(fast_cmd.contains("--no-webui"));
+        assert!(fast_cmd.contains("--fit off"));
+        assert!(!fast_cmd.contains("--fit on"));
+        assert!(fast_cmd.contains("-t 5"));
+        assert!(fast_cmd.contains("--moe-cache-mib 2560"));
+        assert!(fast_cmd.contains("--n-cpu-moe 25"));
+        assert!(fast_cmd.contains("--load-mode none --lazy-mode on --cache-ram 0 --no-warmup"));
+        assert!(fast_cmd.contains(&format!("--ple \"{}\"", shard2.to_string_lossy())));
+        assert!(fast_cmd.contains(&format!(
+            "--spec-type draft-dflash2 -md \"{}\"",
+            draft.to_string_lossy()
+        )));
+
+        // 2. Qwen4 Auto with >32K context automatically switches to BasinKV (NVFP4 + host KV + LONG prefill)
+        let mut basinkv = qwen4.clone();
+        basinkv.ctx_size = Some(65536);
+        basinkv.betelgeuse = Some(crate::state::BetelgeuseOptions {
+            enable_dashboard: Some(true),
+            ..Default::default()
+        });
+        let basin_cmd = build_betelgeuse_server_cmd_with_hw(bin, &basinkv, Some(12288), 6);
+        assert!(!basin_cmd.contains("--no-webui"));
+        assert!(basin_cmd.contains("-c 65536"));
+        assert!(basin_cmd.contains("-ctk nvfp4 -ctv nvfp4 --kv-host-mib 256"));
+        assert!(basin_cmd.contains("--prefill-min-tokens 32768"));
+        assert!(basin_cmd.contains("--fit off"));
+
+        // 3. Muse-Glimmer Auto -> agent mode with DFlash draft, no --fit on or -ctk clobbering
+        let mut glimmer = qwen4.clone();
+        glimmer.name = "Muse-Glimmer-1.5-30B-FQ4-G256".into();
+        glimmer.file_path = glimmer_target.to_string_lossy().into_owned();
+        glimmer.detected_draft_path = Some(glimmer_draft.to_string_lossy().into_owned());
+        glimmer.detected_draft_kind = Some("dflash2".into());
+        glimmer.detected_mmproj_path = Some(mmproj.to_string_lossy().into_owned());
+        let glimmer_cmd = build_betelgeuse_server_cmd_with_hw(bin, &glimmer, Some(12288), 6);
+        assert!(glimmer_cmd.contains("--glimmer-mode agent"));
+        assert!(glimmer_cmd.contains(&format!(
+            "--glimmer-draft \"{}\"",
+            glimmer_draft.to_string_lossy()
+        )));
+        assert!(glimmer_cmd.contains(&format!("--mmproj \"{}\"", mmproj.to_string_lossy())));
+        assert!(!glimmer_cmd.contains("--fit"));
+        assert!(!glimmer_cmd.contains("-ctk"));
+
+        // Solo mode uses --glimmer-solo and skips --mmproj per upstream constraint
+        let mut solo = glimmer.clone();
+        solo.detected_draft_path = Some(glimmer_solo.to_string_lossy().into_owned());
+        solo.detected_draft_kind = Some("solospec".into());
+        let solo_cmd = build_betelgeuse_server_cmd_with_hw(bin, &solo, Some(12288), 6);
+        assert!(solo_cmd.contains("--glimmer-mode solo"));
+        assert!(solo_cmd.contains(&format!(
+            "--glimmer-solo \"{}\"",
+            glimmer_solo.to_string_lossy()
+        )));
+        assert!(!solo_cmd.contains("--mmproj"));
+
+        // 4. Generic GGUF with extra_args overrides does not duplicate flags
+        let mut generic = qwen4.clone();
+        generic.name = "Llama-3.3-8B-Q4_K_M".into();
+        generic.file_path = "C:\\My Models\\Llama 3.3\\Llama-3.3-8B-Q4_K_M.gguf".into();
+        generic.ctx_size = Some(8192);
+        generic.extra_args = "-t 4 -c 16384".into();
+        let gen_cmd = build_betelgeuse_server_cmd_with_hw(bin, &generic, Some(12288), 8);
+        assert!(!gen_cmd.contains("--n-cpu-moe"));
+        assert!(!gen_cmd.contains("-t 7"));
+        assert!(!gen_cmd.contains("-c 8192"));
+        assert!(gen_cmd.contains("-t 4 -c 16384"));
     }
 }

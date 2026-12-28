@@ -4,7 +4,7 @@ use crate::{
     backends::find_installed_binary_for_backend,
     models::{
         compute_model_routability, dir_size, extract_quantization, infer_gguf_backend_and_task,
-        LocalModel, MmprojCandidate,
+        DraftCandidate, LocalModel, MmprojCandidate,
     },
     state::AppState,
 };
@@ -139,6 +139,9 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
             rustingstrata: ov
                 .and_then(|o| o.rustingstrata.as_ref())
                 .and_then(|opts| opts.normalized()),
+            betelgeuse: ov
+                .and_then(|o| o.betelgeuse.as_ref())
+                .and_then(|opts| opts.normalized()),
             audiocpp,
             detected_audio_family,
             detected_audio_task,
@@ -146,6 +149,9 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
             detected_mmproj_path: item.detected_mmproj_path.clone(),
             detected_mmproj_size_bytes: item.detected_mmproj_size_bytes,
             available_mmproj_files: item.available_mmproj_files.clone(),
+            detected_draft_path: item.detected_draft_path.clone(),
+            detected_draft_kind: item.detected_draft_kind.clone(),
+            available_draft_files: item.available_draft_files.clone(),
             gguf_meta: item.gguf_meta.clone(),
             extra_args: ov.map(|o| o.extra_args.clone()).unwrap_or_default(),
             ttl_secs: ov.and_then(|o| o.ttl_secs),
@@ -177,6 +183,9 @@ struct Found {
     detected_mmproj_path: Option<String>,
     detected_mmproj_size_bytes: u64,
     available_mmproj_files: Vec<MmprojCandidate>,
+    detected_draft_path: Option<String>,
+    detected_draft_kind: Option<String>,
+    available_draft_files: Vec<DraftCandidate>,
     gguf_meta: Option<GgufMemoryMeta>,
 }
 pub fn invalidate(state: &AppState) {
@@ -368,6 +377,7 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
     let mut safetensors_folders: HashSet<PathBuf> = HashSet::new();
     let mut items = Vec::new();
     let mut mmprojs_by_dir: HashMap<PathBuf, Vec<MmprojCandidate>> = HashMap::new();
+    let mut drafts_by_dir: HashMap<PathBuf, Vec<DraftCandidate>> = HashMap::new();
     let mut gguf_stems_by_dir: HashMap<PathBuf, Vec<String>> = HashMap::new();
 
     for root in roots {
@@ -397,6 +407,40 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
                         });
                 }
                 continue;
+            }
+
+            if lower.ends_with(".gguf") {
+                if let Some(draft_kind) = detect_betelgeuse_draft_kind(&lower) {
+                    if let Some(parent) = path.parent() {
+                        let size = entry.metadata().map(|m| m.len()).unwrap_or_default();
+                        let cand = DraftCandidate {
+                            path: path.to_string_lossy().into_owned(),
+                            file_name: filename.into_owned(),
+                            size_bytes: size,
+                            kind: draft_kind.to_string(),
+                        };
+                        drafts_by_dir
+                            .entry(parent.to_owned())
+                            .or_default()
+                            .push(cand.clone());
+                        // Also register drafts located under a `drafts/` subfolder with the parent model dir
+                        if parent
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| {
+                                n.eq_ignore_ascii_case("drafts") || n.eq_ignore_ascii_case("draft")
+                            })
+                        {
+                            if let Some(grandparent) = parent.parent() {
+                                drafts_by_dir
+                                    .entry(grandparent.to_owned())
+                                    .or_default()
+                                    .push(cand);
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
 
             let (target, format, size, quant, pre_detected_audio) = if lower.ends_with(".onnx") {
@@ -497,6 +541,9 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
                 detected_mmproj_path: None,
                 detected_mmproj_size_bytes: 0,
                 available_mmproj_files: Vec::new(),
+                detected_draft_path: None,
+                detected_draft_kind: None,
+                available_draft_files: Vec::new(),
                 gguf_meta,
             });
         }
@@ -510,6 +557,16 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
                 .then_with(|| a.file_name.cmp(&b.file_name))
         });
     }
+    for list in drafts_by_dir.values_mut() {
+        list.sort_by(|a, b| {
+            draft_priority_rank(&a.file_name.to_ascii_lowercase(), &a.kind)
+                .cmp(&draft_priority_rank(
+                    &b.file_name.to_ascii_lowercase(),
+                    &b.kind,
+                ))
+                .then_with(|| a.file_name.cmp(&b.file_name))
+        });
+    }
     for item in &mut items {
         if item.format != "GGUF" {
             continue;
@@ -517,17 +574,23 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
         let Some(parent) = Path::new(&item.path).parent() else {
             continue;
         };
-        let Some(candidates) = mmprojs_by_dir.get(parent) else {
-            continue;
-        };
-        item.available_mmproj_files = candidates.clone();
-        let sibling_stems = gguf_stems_by_dir
-            .get(parent)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        if let Some(best) = select_best_mmproj(&item.name, sibling_stems, candidates) {
-            item.detected_mmproj_path = Some(best.path);
-            item.detected_mmproj_size_bytes = best.size_bytes;
+        if let Some(candidates) = mmprojs_by_dir.get(parent) {
+            item.available_mmproj_files = candidates.clone();
+            let sibling_stems = gguf_stems_by_dir
+                .get(parent)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(best) = select_best_mmproj(&item.name, sibling_stems, candidates) {
+                item.detected_mmproj_path = Some(best.path);
+                item.detected_mmproj_size_bytes = best.size_bytes;
+            }
+        }
+        if let Some(draft_candidates) = drafts_by_dir.get(parent) {
+            item.available_draft_files = draft_candidates.clone();
+            if let Some(best) = select_best_draft(&item.name, draft_candidates) {
+                item.detected_draft_path = Some(best.path);
+                item.detected_draft_kind = Some(best.kind);
+            }
         }
     }
 
@@ -550,11 +613,76 @@ fn normalize_gpu_fit_mode(raw: Option<&str>) -> String {
     }
 }
 
+fn detect_betelgeuse_draft_kind(file_name_lower: &str) -> Option<&'static str> {
+    if file_name_lower.contains("dflash") || file_name_lower.contains("sagittarius") {
+        Some("dflash2")
+    } else if file_name_lower.contains("solospec") {
+        Some("solospec")
+    } else {
+        None
+    }
+}
+
+fn draft_priority_rank(file_name_lower: &str, kind: &str) -> u8 {
+    match kind {
+        "dflash2" if file_name_lower.contains("mix") => 0,
+        "dflash2" => 1,
+        "solospec" => 2,
+        _ => 3,
+    }
+}
+
+fn select_best_draft(model_stem: &str, candidates: &[DraftCandidate]) -> Option<DraftCandidate> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let model_lower = model_stem.to_ascii_lowercase();
+    let is_glimmer = model_lower.contains("glimmer");
+    let is_qwen4 = model_lower.contains("qwen4");
+
+    candidates
+        .iter()
+        .filter(|c| {
+            let cl = c.file_name.to_ascii_lowercase();
+            if is_glimmer {
+                cl.contains("glimmer") || !cl.contains("qwen")
+            } else if is_qwen4 {
+                cl.contains("qwen4") || cl.contains("sagittarius") || !cl.contains("glimmer")
+            } else {
+                true
+            }
+        })
+        .min_by_key(|c| {
+            let cl = c.file_name.to_ascii_lowercase();
+            let family_match = if (is_glimmer && cl.contains("glimmer"))
+                || (is_qwen4 && (cl.contains("qwen4") || cl.contains("sagittarius")))
+            {
+                0u8
+            } else {
+                1u8
+            };
+            (
+                family_match,
+                draft_priority_rank(&cl, &c.kind),
+                c.size_bytes,
+            )
+        })
+        .cloned()
+}
+
 fn normalize_kv_cache_preset(raw: Option<&str>) -> Option<String> {
     match raw {
         Some("q8_0") => Some("q8_0".to_string()),
+        Some("q5") => Some("q5".to_string()),
         Some("q4_0") => Some("q4_0".to_string()),
         Some("q2") => Some("q2".to_string()),
+        Some("nvfp4") => Some("nvfp4".to_string()),
+        Some("turbo4") => Some("turbo4".to_string()),
+        Some("turbo4-3") => Some("turbo4-3".to_string()),
+        Some("turbo3") => Some("turbo3".to_string()),
+        Some("turbo4-2") => Some("turbo4-2".to_string()),
+        Some("turbo3-2") => Some("turbo3-2".to_string()),
+        Some("turbo2") => Some("turbo2".to_string()),
         _ => None,
     }
 }
@@ -906,5 +1034,44 @@ mod tests {
         assert_eq!(sf.1, "tts");
         assert_eq!(sf.2.as_deref(), Some("custom_voice"));
         assert!(detect_audiocpp_safetensors_dir(&tok_dir).is_none());
+    }
+
+    #[test]
+    fn pairs_betelgeuse_drafts_in_subfolder_and_prefers_mix() {
+        let candidates = vec![
+            DraftCandidate {
+                path: "C:\\m\\drafts\\Muse-Glimmer-SoloSpec-F16.gguf".into(),
+                file_name: "Muse-Glimmer-SoloSpec-F16.gguf".into(),
+                size_bytes: 235_000_000,
+                kind: "solospec".into(),
+            },
+            DraftCandidate {
+                path: "C:\\m\\drafts\\Muse-Glimmer-DFlash-32223.gguf".into(),
+                file_name: "Muse-Glimmer-DFlash-32223.gguf".into(),
+                size_bytes: 1_190_000_000,
+                kind: "dflash2".into(),
+            },
+            DraftCandidate {
+                path: "C:\\m\\drafts\\Muse-Glimmer-DFlash-mix.gguf".into(),
+                file_name: "Muse-Glimmer-DFlash-mix.gguf".into(),
+                size_bytes: 1_110_000_000,
+                kind: "dflash2".into(),
+            },
+        ];
+        assert_eq!(
+            detect_betelgeuse_draft_kind("muse-glimmer-dflash-mix.gguf"),
+            Some("dflash2")
+        );
+        assert_eq!(
+            detect_betelgeuse_draft_kind("muse-glimmer-solospec-f16.gguf"),
+            Some("solospec")
+        );
+        assert_eq!(
+            detect_betelgeuse_draft_kind("qwen4-35b-a3b-ud-iq4_xs.gguf"),
+            None
+        );
+        let best = select_best_draft("Muse-Glimmer-1.5-30B-FQ4-G256", &candidates).unwrap();
+        assert_eq!(best.file_name, "Muse-Glimmer-DFlash-mix.gguf");
+        assert_eq!(best.kind, "dflash2");
     }
 }

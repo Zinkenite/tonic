@@ -32,6 +32,7 @@ import {
 import { DiscoverModelDetail } from "./models/DiscoverModelDetail";
 import {
   buildAudioCppOptionsFromForm,
+  buildBetelgeuseOptionsFromForm,
   buildFormFromModel,
   buildRustingStrataOptionsFromForm,
   computeGpuLayersAndFit,
@@ -110,6 +111,17 @@ const EMPTY_FORM: LocalModelFormState = {
   formStrataMtpDrafts: "",
   formStrataPleRows: "",
   formStrataArena: false,
+  formStrataEnableWebui: false,
+  formBetelgeuseProfile: "",
+  formBetelgeuseMoeCacheMib: "",
+  formBetelgeuseMoeCacheCpuShare: "",
+  formBetelgeuseKvHostMib: "",
+  formBetelgeuseGlimmerMode: "",
+  formBetelgeuseDraft: "__auto__",
+  formBetelgeusePle: "__auto__",
+  formBetelgeusePrefillUbatch: "",
+  formBetelgeusePrefillMinTokens: "",
+  formBetelgeuseEnableDashboard: false,
   formAudioFamily: "",
   formAudioTask: "",
   formAudioComputeBackend: "",
@@ -690,6 +702,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           supportsLlmFlags && form.formKvCache ? form.formKvCache : null,
         mmprojPath: mmprojOverride,
         rustingstrata: buildRustingStrataOptionsFromForm(form),
+        betelgeuse: buildBetelgeuseOptionsFromForm(form),
         audiocpp: audiocppOpts,
         extraArgs: form.formExtraArgs,
         ttlSecs:
@@ -721,6 +734,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       kvCachePreset: m.kvCachePreset,
       mmprojPath: m.mmprojPath,
       rustingstrata: m.rustingstrata ?? null,
+      betelgeuse: m.betelgeuse ?? null,
       audiocpp: m.audiocpp ?? null,
       extraArgs: m.extraArgs,
       ttlSecs: m.ttlSecs,
@@ -1430,6 +1444,18 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
             onRequestDelete={setDeleteTarget}
             onOpenFolder={onOpenFolder}
             onGoToBackends={() => guardUnsaved(onGoToBackends)}
+            onBrowseDiscoverAuthor={(author) =>
+              guardUnsaved(() => {
+                setMode("discover");
+                setHfFormat("gguf");
+                setHfTaskFilter("all");
+                setHfQuery("");
+                setDiscoverFilters({
+                  ...DEFAULT_DISCOVER_FILTERS,
+                  author,
+                });
+              })
+            }
             onChatWithModel={onChatWithModel}
             availableBackendOptions={availableBackendOptions}
           />

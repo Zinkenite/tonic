@@ -51,6 +51,7 @@ export const api = {
       | "q5"
       | "q4_0"
       | "q2"
+      | "nvfp4"
       | "turbo4"
       | "turbo4-3"
       | "turbo3"

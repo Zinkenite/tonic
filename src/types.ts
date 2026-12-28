@@ -6,6 +6,7 @@ export type KvCachePreset =
   | "q5"
   | "q4_0"
   | "q2"
+  | "nvfp4"
   | "turbo4"
   | "turbo4-3"
   | "turbo3"
@@ -14,6 +15,8 @@ export type KvCachePreset =
   | "turbo2";
 export type RustingStrataGpuBackend = "cuda" | "vulkan" | "hip";
 export type RustingStrataPleRows = "auto" | "ram" | "disk";
+export type BetelgeuseProfile = "qwen4-fast" | "qwen4-basinkv" | "glimmer" | "generic";
+export type BetelgeuseGlimmerMode = "base" | "da2" | "agent" | "solo";
 export type AudioCppComputeBackend = "cuda" | "vulkan" | "cpu" | "cpu-optimized" | "hip";
 
 export interface RustingStrataOptions {
@@ -23,6 +26,20 @@ export interface RustingStrataOptions {
   mtpDrafts?: number | null;
   pleRows?: RustingStrataPleRows | null;
   arena?: boolean | null;
+  enableWebui?: boolean | null;
+}
+
+export interface BetelgeuseOptions {
+  profile?: BetelgeuseProfile | null;
+  moeCacheMib?: number | null;
+  moeCacheCpuShare?: number | null;
+  kvHostMib?: number | null;
+  glimmerMode?: BetelgeuseGlimmerMode | null;
+  draftPath?: string | null;
+  plePath?: string | null;
+  prefillUbatch?: number | null;
+  prefillMinTokens?: number | null;
+  enableDashboard?: boolean | null;
 }
 
 export interface RustingStrataCalibrationInfo {
@@ -144,6 +161,13 @@ export interface MmprojCandidate {
   path: string;
   fileName: string;
   sizeBytes: number;
+}
+
+export interface DraftCandidate {
+  path: string;
+  fileName: string;
+  sizeBytes: number;
+  kind: "dflash2" | "solospec" | "draft" | string;
 }
 
 export interface GgufMemoryMeta {
@@ -277,6 +301,7 @@ export interface LocalModel {
   kvCachePreset: KvCachePreset | null;
   mmprojPath: string | null;
   rustingstrata?: RustingStrataOptions | null;
+  betelgeuse?: BetelgeuseOptions | null;
   audiocpp?: AudioCppOptions | null;
   detectedAudioFamily?: string | null;
   detectedAudioTask?: string | null;
@@ -284,6 +309,9 @@ export interface LocalModel {
   detectedMmprojPath: string | null;
   detectedMmprojSizeBytes: number;
   availableMmprojFiles: MmprojCandidate[];
+  detectedDraftPath?: string | null;
+  detectedDraftKind?: string | null;
+  availableDraftFiles?: DraftCandidate[];
   ggufMeta: GgufMemoryMeta | null;
   extraArgs: string;
   ttlSecs: number | null;
@@ -307,6 +335,7 @@ export interface ModelOverride {
   kvCachePreset?: KvCachePreset | null;
   mmprojPath?: string | null;
   rustingstrata?: RustingStrataOptions | null;
+  betelgeuse?: BetelgeuseOptions | null;
   audiocpp?: AudioCppOptions | null;
   extraArgs: string;
   ttlSecs: number | null;

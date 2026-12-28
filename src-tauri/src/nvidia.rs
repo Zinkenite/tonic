@@ -35,6 +35,13 @@ pub fn compute_capability() -> Option<(i32, i32)> {
         Some((cc.major, cc.minor))
     })
 }
+pub fn primary_vram_mib() -> Option<u32> {
+    static VRAM: OnceLock<Option<u32>> = OnceLock::new();
+    *VRAM.get_or_init(|| {
+        let mem = driver()?.device_by_index(0).ok()?.memory_info().ok()?;
+        u32::try_from(mem.total >> 20).ok()
+    })
+}
 pub fn snapshot(processes: bool) -> Option<(Vec<GpuInfo>, HashMap<u32, u64>)> {
     let api = driver()?;
     let version = api.sys_driver_version().ok();

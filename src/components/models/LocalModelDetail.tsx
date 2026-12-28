@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
   ChevronRight,
   Copy,
+  ExternalLink,
   FolderOpen,
+  Globe,
   Info,
   MessageSquare,
   Mic,
@@ -23,6 +26,7 @@ import {
 } from "lucide-react";
 import { api } from "../../api";
 import {
+  getBetelgeuseSupportTier,
   getCompatibleBackendSelectOptions,
   type BackendOption,
 } from "../../lib/backendCompatibility";
@@ -65,6 +69,9 @@ import {
   type AudioCppComputeBackend,
   type AudioCppOptions,
   type BackendsPayload,
+  type BetelgeuseGlimmerMode,
+  type BetelgeuseOptions,
+  type BetelgeuseProfile,
   type ConcurrencyMode,
   type GpuFitMode,
   type KvCachePreset,
@@ -136,6 +143,17 @@ export interface LocalModelFormState {
   formStrataMtpDrafts: string;
   formStrataPleRows: "" | RustingStrataPleRows;
   formStrataArena: boolean;
+  formStrataEnableWebui: boolean;
+  formBetelgeuseProfile: "" | BetelgeuseProfile;
+  formBetelgeuseMoeCacheMib: string;
+  formBetelgeuseMoeCacheCpuShare: string;
+  formBetelgeuseKvHostMib: string;
+  formBetelgeuseGlimmerMode: "" | BetelgeuseGlimmerMode;
+  formBetelgeuseDraft: string;
+  formBetelgeusePle: string;
+  formBetelgeusePrefillUbatch: string;
+  formBetelgeusePrefillMinTokens: string;
+  formBetelgeuseEnableDashboard: boolean;
   formAudioFamily: string;
   formAudioTask: string;
   formAudioComputeBackend: "" | AudioCppComputeBackend;
@@ -242,6 +260,7 @@ export function buildRustingStrataOptionsFromForm(
       : null;
   const pleRows = form.formStrataPleRows || null;
   const arena = form.formStrataArena ? true : null;
+  const enableWebui = form.formStrataEnableWebui ? true : null;
 
   if (
     !gpuBackend &&
@@ -249,7 +268,8 @@ export function buildRustingStrataOptionsFromForm(
     vramMarginMb === null &&
     mtpDrafts === null &&
     !pleRows &&
-    !arena
+    !arena &&
+    !enableWebui
   ) {
     return null;
   }
@@ -260,6 +280,7 @@ export function buildRustingStrataOptionsFromForm(
     ...(mtpDrafts !== null ? { mtpDrafts } : {}),
     ...(pleRows ? { pleRows } : {}),
     ...(arena ? { arena } : {}),
+    ...(enableWebui ? { enableWebui } : {}),
   };
 }
 
@@ -273,7 +294,118 @@ function sameRustingStrataOptions(
     (a?.vramMarginMb ?? null) === (b?.vramMarginMb ?? null) &&
     (a?.mtpDrafts ?? null) === (b?.mtpDrafts ?? null) &&
     (a?.pleRows ?? null) === (b?.pleRows ?? null) &&
-    Boolean(a?.arena) === Boolean(b?.arena)
+    Boolean(a?.arena) === Boolean(b?.arena) &&
+    Boolean(a?.enableWebui) === Boolean(b?.enableWebui)
+  );
+}
+
+export function buildBetelgeuseOptionsFromForm(
+  form: LocalModelFormState,
+): BetelgeuseOptions | null {
+  if (form.formBackend !== "betelgeuse") return null;
+  const profile = form.formBetelgeuseProfile || null;
+  const parsedMoeCache = form.formBetelgeuseMoeCacheMib.trim()
+    ? Number(form.formBetelgeuseMoeCacheMib)
+    : null;
+  const moeCacheMib =
+    parsedMoeCache !== null &&
+    Number.isFinite(parsedMoeCache) &&
+    parsedMoeCache >= 0
+      ? Math.floor(parsedMoeCache)
+      : null;
+  const parsedCpuShare = form.formBetelgeuseMoeCacheCpuShare.trim()
+    ? Number(form.formBetelgeuseMoeCacheCpuShare)
+    : null;
+  const moeCacheCpuShare =
+    parsedCpuShare !== null &&
+    Number.isFinite(parsedCpuShare) &&
+    parsedCpuShare >= 0 &&
+    parsedCpuShare <= 1
+      ? parsedCpuShare
+      : null;
+  const parsedKvHost = form.formBetelgeuseKvHostMib.trim()
+    ? Number(form.formBetelgeuseKvHostMib)
+    : null;
+  const kvHostMib =
+    parsedKvHost !== null && Number.isFinite(parsedKvHost) && parsedKvHost > 0
+      ? Math.floor(parsedKvHost)
+      : null;
+  const glimmerMode = form.formBetelgeuseGlimmerMode || null;
+  const draftPath =
+    form.formBetelgeuseDraft === "__auto__"
+      ? null
+      : form.formBetelgeuseDraft === "__disabled__"
+        ? ""
+        : form.formBetelgeuseDraft.trim() || null;
+  const plePath =
+    form.formBetelgeusePle === "__auto__"
+      ? null
+      : form.formBetelgeusePle === "__disabled__"
+        ? ""
+        : form.formBetelgeusePle.trim() || null;
+  const parsedPrefillUbatch = form.formBetelgeusePrefillUbatch.trim()
+    ? Number(form.formBetelgeusePrefillUbatch)
+    : null;
+  const prefillUbatch =
+    parsedPrefillUbatch !== null &&
+    Number.isFinite(parsedPrefillUbatch) &&
+    parsedPrefillUbatch > 0
+      ? Math.floor(parsedPrefillUbatch)
+      : null;
+  const parsedPrefillMin = form.formBetelgeusePrefillMinTokens.trim()
+    ? Number(form.formBetelgeusePrefillMinTokens)
+    : null;
+  const prefillMinTokens =
+    parsedPrefillMin !== null &&
+    Number.isFinite(parsedPrefillMin) &&
+    parsedPrefillMin > 0
+      ? Math.floor(parsedPrefillMin)
+      : null;
+  const enableDashboard = form.formBetelgeuseEnableDashboard ? true : null;
+
+  if (
+    !profile &&
+    moeCacheMib === null &&
+    moeCacheCpuShare === null &&
+    kvHostMib === null &&
+    !glimmerMode &&
+    draftPath === null &&
+    plePath === null &&
+    prefillUbatch === null &&
+    prefillMinTokens === null &&
+    !enableDashboard
+  ) {
+    return null;
+  }
+  return {
+    ...(profile ? { profile } : {}),
+    ...(moeCacheMib !== null ? { moeCacheMib } : {}),
+    ...(moeCacheCpuShare !== null ? { moeCacheCpuShare } : {}),
+    ...(kvHostMib !== null ? { kvHostMib } : {}),
+    ...(glimmerMode ? { glimmerMode } : {}),
+    ...(draftPath !== null ? { draftPath } : {}),
+    ...(plePath !== null ? { plePath } : {}),
+    ...(prefillUbatch !== null ? { prefillUbatch } : {}),
+    ...(prefillMinTokens !== null ? { prefillMinTokens } : {}),
+    ...(enableDashboard ? { enableDashboard } : {}),
+  };
+}
+
+function sameBetelgeuseOptions(
+  a: BetelgeuseOptions | null | undefined,
+  b: BetelgeuseOptions | null | undefined,
+): boolean {
+  return (
+    (a?.profile ?? null) === (b?.profile ?? null) &&
+    (a?.moeCacheMib ?? null) === (b?.moeCacheMib ?? null) &&
+    (a?.moeCacheCpuShare ?? null) === (b?.moeCacheCpuShare ?? null) &&
+    (a?.kvHostMib ?? null) === (b?.kvHostMib ?? null) &&
+    (a?.glimmerMode ?? null) === (b?.glimmerMode ?? null) &&
+    (a?.draftPath ?? null) === (b?.draftPath ?? null) &&
+    (a?.plePath ?? null) === (b?.plePath ?? null) &&
+    (a?.prefillUbatch ?? null) === (b?.prefillUbatch ?? null) &&
+    (a?.prefillMinTokens ?? null) === (b?.prefillMinTokens ?? null) &&
+    Boolean(a?.enableDashboard) === Boolean(b?.enableDashboard)
   );
 }
 
@@ -327,6 +459,46 @@ export function buildFormFromModel(m: LocalModel): LocalModelFormState {
         : "",
     formStrataPleRows: m.rustingstrata?.pleRows ?? "",
     formStrataArena: Boolean(m.rustingstrata?.arena),
+    formStrataEnableWebui: Boolean(m.rustingstrata?.enableWebui),
+    formBetelgeuseProfile: m.betelgeuse?.profile ?? "",
+    formBetelgeuseMoeCacheMib:
+      m.betelgeuse?.moeCacheMib !== null &&
+      m.betelgeuse?.moeCacheMib !== undefined
+        ? String(m.betelgeuse.moeCacheMib)
+        : "",
+    formBetelgeuseMoeCacheCpuShare:
+      m.betelgeuse?.moeCacheCpuShare !== null &&
+      m.betelgeuse?.moeCacheCpuShare !== undefined
+        ? String(m.betelgeuse.moeCacheCpuShare)
+        : "",
+    formBetelgeuseKvHostMib:
+      m.betelgeuse?.kvHostMib !== null && m.betelgeuse?.kvHostMib !== undefined
+        ? String(m.betelgeuse.kvHostMib)
+        : "",
+    formBetelgeuseGlimmerMode: m.betelgeuse?.glimmerMode ?? "",
+    formBetelgeuseDraft:
+      m.betelgeuse?.draftPath === null || m.betelgeuse?.draftPath === undefined
+        ? "__auto__"
+        : m.betelgeuse.draftPath === ""
+          ? "__disabled__"
+          : m.betelgeuse.draftPath,
+    formBetelgeusePle:
+      m.betelgeuse?.plePath === null || m.betelgeuse?.plePath === undefined
+        ? "__auto__"
+        : m.betelgeuse.plePath === ""
+          ? "__disabled__"
+          : m.betelgeuse.plePath,
+    formBetelgeusePrefillUbatch:
+      m.betelgeuse?.prefillUbatch !== null &&
+      m.betelgeuse?.prefillUbatch !== undefined
+        ? String(m.betelgeuse.prefillUbatch)
+        : "",
+    formBetelgeusePrefillMinTokens:
+      m.betelgeuse?.prefillMinTokens !== null &&
+      m.betelgeuse?.prefillMinTokens !== undefined
+        ? String(m.betelgeuse.prefillMinTokens)
+        : "",
+    formBetelgeuseEnableDashboard: Boolean(m.betelgeuse?.enableDashboard),
     formAudioFamily: m.audiocpp?.family ?? "",
     formAudioTask: m.audiocpp?.audioTask ?? "",
     formAudioComputeBackend: m.audiocpp?.computeBackend ?? "",
@@ -397,6 +569,10 @@ export function isModelFormDirty(
       buildRustingStrataOptionsFromForm(form),
       model.backendId === "rustingstrata" ? model.rustingstrata : null,
     ) ||
+    !sameBetelgeuseOptions(
+      buildBetelgeuseOptionsFromForm(form),
+      model.backendId === "betelgeuse" ? model.betelgeuse : null,
+    ) ||
     !sameAudioCppOptions(
       buildAudioCppOptionsFromForm(form),
       model.backendId === "audio.cpp" ? model.audiocpp : null,
@@ -429,6 +605,7 @@ interface LocalModelDetailProps {
   onRequestDelete: (m: LocalModel) => void;
   onOpenFolder: (path: string) => void;
   onGoToBackends: () => void;
+  onBrowseDiscoverAuthor?: (author: string) => void;
   onChatWithModel?: (modelId: string) => void;
   availableBackendOptions: BackendOption[];
   onSaveOverride?: (ov: ModelOverride) => Promise<void>;
@@ -459,6 +636,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   onRequestDelete,
   onOpenFolder,
   onGoToBackends,
+  onBrowseDiscoverAuthor,
   onChatWithModel,
   availableBackendOptions,
 }) => {
@@ -471,7 +649,22 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
         form.formStrataVramMarginMb.trim() ||
         form.formStrataMtpDrafts ||
         form.formStrataPleRows ||
-        form.formStrataArena,
+        form.formStrataArena ||
+        form.formStrataEnableWebui,
+    ),
+  );
+  const [betelgeuseTuningOpen, setBetelgeuseTuningOpen] = useState(
+    Boolean(
+      form.formBetelgeuseProfile ||
+        form.formBetelgeuseMoeCacheMib.trim() ||
+        form.formBetelgeuseMoeCacheCpuShare.trim() ||
+        form.formBetelgeuseKvHostMib.trim() ||
+        form.formBetelgeuseGlimmerMode ||
+        form.formBetelgeuseDraft !== "__auto__" ||
+        form.formBetelgeusePle !== "__auto__" ||
+        form.formBetelgeusePrefillUbatch.trim() ||
+        form.formBetelgeusePrefillMinTokens.trim() ||
+        form.formBetelgeuseEnableDashboard,
     ),
   );
   const [audioDefaultsOpen, setAudioDefaultsOpen] = useState(
@@ -547,7 +740,72 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
 
   const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
   const isRustingStrata = form.formBackend === "rustingstrata";
+  const isBetelgeuse = form.formBackend === "betelgeuse";
   const isAudioCpp = form.formBackend === "audio.cpp";
+  const betelgeuseSupportTier = getBetelgeuseSupportTier(model);
+  const routerBaseUrl = routerStatus?.endpointUrl
+    ? routerStatus.endpointUrl.replace(/\/v1\/?$/, "")
+    : routerStatus?.uiUrl
+      ? routerStatus.uiUrl.replace(/\/ui\/?$/, "")
+      : null;
+  const encodedModelId = encodeURIComponent(model.id);
+  const betelgeuseDashboardUrl = routerBaseUrl
+    ? `${routerBaseUrl}/upstream/${encodedModelId}/betelgeuse`
+    : null;
+  const strataWebuiUrl = routerBaseUrl
+    ? `${routerBaseUrl}/upstream/${encodedModelId}/`
+    : null;
+  const betelgeuseAutoPreview = (() => {
+    const requestedCtx = Number(form.formCtx) || null;
+    const resolvedProfile: BetelgeuseProfile =
+      form.formBetelgeuseProfile ||
+      (betelgeuseSupportTier === "glimmer"
+        ? "glimmer"
+        : betelgeuseSupportTier === "qwen4"
+          ? requestedCtx && requestedCtx > 32768
+            ? "qwen4-basinkv"
+            : "qwen4-fast"
+          : "generic");
+    const primaryGpuVramMib =
+      system?.gpus.find((g) => g.vendor.toUpperCase() === "NVIDIA")
+        ?.vramTotalMb ??
+      system?.gpus[0]?.vramTotalMb ??
+      0;
+    const lower = `${model.name} ${model.filePath}`.toLowerCase();
+    const weightsEst = lower.includes("ud-iq4_xs")
+      ? 8000
+      : lower.includes("gsq")
+        ? 6100
+        : 7000;
+    const autoMoeCacheMib =
+      primaryGpuVramMib > 0
+        ? Math.min(
+            4096,
+            Math.max(
+              0,
+              Math.floor((primaryGpuVramMib - weightsEst - 1536) / 256) * 256,
+            ),
+          )
+        : 2800;
+    const physCores =
+      system?.physicalCores ??
+      Math.max(1, Math.floor((system?.logicalCores ?? 8) / 2));
+    const autoThreads =
+      physCores > 1 ? Math.max(1, Math.min(physCores - 1, 8)) : 1;
+    const autoGlimmerMode: BetelgeuseGlimmerMode =
+      model.detectedDraftKind === "dflash2"
+        ? "agent"
+        : model.detectedDraftKind === "solospec"
+          ? "solo"
+          : "base";
+    return {
+      resolvedProfile,
+      primaryGpuVramMib,
+      autoMoeCacheMib,
+      autoThreads,
+      autoGlimmerMode,
+    };
+  })();
   const isAudioModel =
     isAudioCpp ||
     form.formBackend === "whisper.cpp" ||
@@ -721,6 +979,20 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
     form.formStrataMtpDrafts !== "",
     form.formStrataPleRows !== "",
     form.formStrataArena,
+    form.formStrataEnableWebui,
+  ].filter(Boolean).length;
+
+  const betelgeuseTuningActiveCount = [
+    form.formBetelgeuseProfile !== "",
+    form.formBetelgeuseMoeCacheMib.trim() !== "",
+    form.formBetelgeuseMoeCacheCpuShare.trim() !== "",
+    form.formBetelgeuseKvHostMib.trim() !== "",
+    form.formBetelgeuseGlimmerMode !== "",
+    form.formBetelgeuseDraft !== "__auto__",
+    form.formBetelgeusePle !== "__auto__",
+    form.formBetelgeusePrefillUbatch.trim() !== "",
+    form.formBetelgeusePrefillMinTokens.trim() !== "",
+    form.formBetelgeuseEnableDashboard,
   ].filter(Boolean).length;
 
   const audioDefaultsActiveCount = [
@@ -746,6 +1018,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       form.formCustomCmd.trim() !== "" ||
       (isRustingStrata &&
         (form.formStrataGpuBackend || strataTuningActiveCount > 0)) ||
+      (isBetelgeuse && betelgeuseTuningActiveCount > 0) ||
       (isAudioCpp &&
         (form.formAudioFamily.trim() !== "" ||
           form.formAudioTask.trim() !== "" ||
@@ -874,6 +1147,17 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       formStrataMtpDrafts: "",
       formStrataPleRows: "",
       formStrataArena: false,
+      formStrataEnableWebui: false,
+      formBetelgeuseProfile: "",
+      formBetelgeuseMoeCacheMib: "",
+      formBetelgeuseMoeCacheCpuShare: "",
+      formBetelgeuseKvHostMib: "",
+      formBetelgeuseGlimmerMode: "",
+      formBetelgeuseDraft: "__auto__",
+      formBetelgeusePle: "__auto__",
+      formBetelgeusePrefillUbatch: "",
+      formBetelgeusePrefillMinTokens: "",
+      formBetelgeuseEnableDashboard: false,
       formAudioFamily: "",
       formAudioTask: "",
       formAudioComputeBackend: "",
@@ -1054,6 +1338,40 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                   <span>Chat</span>
                 </button>
               )}
+
+            {((model.backendId === "betelgeuse" &&
+              model.betelgeuse?.enableDashboard &&
+              betelgeuseDashboardUrl) ||
+              (model.backendId === "rustingstrata" &&
+                model.rustingstrata?.enableWebui &&
+                strataWebuiUrl)) && (
+              <button
+                type="button"
+                disabled={!routerStatus?.running || !isRunning}
+                onClick={() => {
+                  const targetUrl =
+                    model.backendId === "betelgeuse"
+                      ? betelgeuseDashboardUrl
+                      : strataWebuiUrl;
+                  if (targetUrl) openUrl(targetUrl).catch(() => {});
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2738] border border-[#29354d] text-xs font-medium text-[#cfd8e8] transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                title={
+                  routerStatus?.running && isRunning
+                    ? model.backendId === "betelgeuse"
+                      ? `Open Betelgeuse dashboard (${betelgeuseDashboardUrl})`
+                      : `Open RustingStrata Web UI (${strataWebuiUrl})`
+                    : "Load this model while the router is running to open its Web UI"
+                }
+              >
+                <ExternalLink className="w-3.5 h-3.5 text-[#f5b038]" />
+                <span>
+                  {model.backendId === "betelgeuse"
+                    ? "Open Dashboard"
+                    : "Open Web UI"}
+                </span>
+              </button>
+            )}
 
             {canTestAudio && model.routable && (
               <button
@@ -1240,6 +1558,13 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                     <span>{activeVariantRuntimeStatus.message}</span>
                   </div>
                 ) : null
+              ) : isBetelgeuse ? (
+                activeVariantRuntimeStatus?.level === "warning" ? (
+                  <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/8 border border-amber-500/25 text-xs text-amber-200/90">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>{activeVariantRuntimeStatus.message}</span>
+                  </div>
+                ) : null
               ) : (
                 <>
                   {effectiveBackendNote && (
@@ -1294,7 +1619,22 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                             nextPatch.formGpuOffloadMode = "auto-fit";
                             nextPatch.formGpuLayers = "";
                           }
-                        } else if (form.formKvCache === "q2") {
+                          if (form.formKvCache === "nvfp4") {
+                            nextPatch.formKvCache = "";
+                          }
+                        } else if (val === "betelgeuse") {
+                          if (
+                            form.formKvCache &&
+                            form.formKvCache !== "q8_0" &&
+                            form.formKvCache !== "q4_0" &&
+                            form.formKvCache !== "nvfp4"
+                          ) {
+                            nextPatch.formKvCache = "";
+                          }
+                        } else if (
+                          form.formKvCache === "q2" ||
+                          form.formKvCache === "nvfp4"
+                        ) {
                           nextPatch.formKvCache = "";
                         }
                         patch(nextPatch);
@@ -1363,6 +1703,71 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                     </div>
                   )}
 
+                  {isBetelgeuse && !form.formCustomCmd.trim() && (
+                    <div className="sm:col-span-2 rounded-xl bg-[#111620] border border-[#222c3e] p-3 flex items-start justify-between gap-3 flex-wrap">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs font-medium text-[#e6ecf5]">
+                            Betelgeuse Auto-Configuration
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${
+                              betelgeuseSupportTier !== "generic"
+                                ? "bg-emerald-500/12 text-emerald-300 border-emerald-500/25"
+                                : "bg-[#18202e] text-[#9aa4b8] border-[#253046]"
+                            }`}
+                          >
+                            {betelgeuseSupportTier === "qwen4"
+                              ? "Validated · Qwen4"
+                              : betelgeuseSupportTier === "glimmer"
+                                ? "Validated · Muse-Glimmer"
+                                : "Generic GGUF"}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-[#8b95aa] font-mono">
+                          {betelgeuseAutoPreview.resolvedProfile ===
+                          "glimmer" ? (
+                            <>
+                              Profile: glimmer ({form.formBetelgeuseGlimmerMode || betelgeuseAutoPreview.autoGlimmerMode}) · 256K BasinKV · native packed engine
+                            </>
+                          ) : betelgeuseAutoPreview.resolvedProfile ===
+                              "qwen4-fast" ||
+                            betelgeuseAutoPreview.resolvedProfile ===
+                              "qwen4-basinkv" ? (
+                            <>
+                              Profile: {betelgeuseAutoPreview.resolvedProfile} ·{" "}
+                              {betelgeuseAutoPreview.primaryGpuVramMib > 0
+                                ? `${Math.round(betelgeuseAutoPreview.primaryGpuVramMib / 1024)} GiB VRAM → `
+                                : ""}
+                              cache{" "}
+                              {form.formBetelgeuseMoeCacheMib.trim() ||
+                                betelgeuseAutoPreview.autoMoeCacheMib}{" "}
+                              MiB · {betelgeuseAutoPreview.autoThreads} threads ·
+                              --fit off
+                            </>
+                          ) : (
+                            <>
+                              Profile: generic · {betelgeuseAutoPreview.autoThreads} threads · no forced --fit override
+                            </>
+                          )}
+                        </p>
+                      </div>
+                      {onBrowseDiscoverAuthor && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onBrowseDiscoverAuthor("Betelgeuse-AI")
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#161d29] hover:bg-[#1e2738] border border-[#29354d] text-[11px] font-medium text-[#cfd8e8] hover:text-[#f5b038] transition-colors cursor-pointer shrink-0"
+                          title="Search Betelgeuse-AI GGUF models in Discover"
+                        >
+                          <Globe className="w-3 h-3 text-[#f5b038]" />
+                          <span>Browse Betelgeuse-AI in Discover</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+
                   {supportsLlmFlags && (
                     <>
                       <div>
@@ -1374,17 +1779,30 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                           value={form.formCtx}
                           onChange={(e) => patch({ formCtx: e.target.value })}
                           placeholder={
-                            isRustingStrata
-                              ? rustingStrataDefaultsToNativeCtx(
-                                  model.ggufMeta?.architecture,
-                                )
-                                ? nativeCtx
+                            isBetelgeuse
+                              ? betelgeuseAutoPreview.resolvedProfile ===
+                                "glimmer"
+                                ? "Auto (262,144 BasinKV)"
+                                : betelgeuseAutoPreview.resolvedProfile ===
+                                    "qwen4-basinkv"
+                                  ? "Auto (65,536 BasinKV)"
+                                  : betelgeuseAutoPreview.resolvedProfile ===
+                                      "qwen4-fast"
+                                    ? "Auto (16,384 · >32K switches to BasinKV)"
+                                    : nativeCtx
+                                      ? `Auto (native ${nativeCtx.toLocaleString()})`
+                                      : "Default (model native)"
+                              : isRustingStrata
+                                ? rustingStrataDefaultsToNativeCtx(
+                                    model.ggufMeta?.architecture,
+                                  )
+                                  ? nativeCtx
+                                    ? `Auto (native ${nativeCtx.toLocaleString()})`
+                                    : "Default (model native)"
+                                  : "Default (4,096)"
+                                : nativeCtx
                                   ? `Auto (native ${nativeCtx.toLocaleString()})`
                                   : "Default (model native)"
-                                : "Default (4,096)"
-                              : nativeCtx
-                                ? `Auto (native ${nativeCtx.toLocaleString()})`
-                                : "Default (model native)"
                           }
                           className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                         />
@@ -1468,9 +1886,14 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                               options={[
                                 {
                                   value: "auto-fit",
-                                  label: supportsFitFlag
-                                    ? "Auto (Fit at load)"
-                                    : "Auto (Backend default)",
+                                  label: isBetelgeuse
+                                    ? betelgeuseAutoPreview.resolvedProfile ===
+                                      "generic"
+                                      ? "Auto (Betelgeuse default)"
+                                      : "Auto (Betelgeuse profile · --fit off)"
+                                    : supportsFitFlag
+                                      ? "Auto (Fit at load)"
+                                      : "Auto (Backend default)",
                                 },
                                 {
                                   value: "all",
@@ -1566,23 +1989,51 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                                       ]
                                     : []),
                                 ]
-                              : [
-                                  {
-                                    value: "",
-                                    label: "Default (FP16)",
-                                    hint: speedHints.kv["f16"],
-                                  },
-                                  {
-                                    value: "q8_0",
-                                    label: "Balanced (Q8_0 + Flash Attn)",
-                                    hint: speedHints.kv["q8_0"],
-                                  },
-                                  {
-                                    value: "q4_0",
-                                    label: "Compact (Q4_0 + Flash Attn)",
-                                    hint: speedHints.kv["q4_0"],
-                                  },
-                                ]
+                              : isBetelgeuse
+                                ? [
+                                    {
+                                      value: "",
+                                      label:
+                                        betelgeuseAutoPreview.resolvedProfile ===
+                                        "qwen4-basinkv"
+                                          ? "Auto (NVFP4 BasinKV)"
+                                          : betelgeuseAutoPreview.resolvedProfile ===
+                                              "qwen4-fast"
+                                            ? "Auto (Q4_0 + Flash Attn)"
+                                            : "Auto (Profile default)",
+                                    },
+                                    {
+                                      value: "nvfp4",
+                                      label: "NVFP4 (BasinKV host-backed)",
+                                    },
+                                    {
+                                      value: "q8_0",
+                                      label: "Balanced (Q8_0 + Flash Attn)",
+                                      hint: speedHints.kv["q8_0"],
+                                    },
+                                    {
+                                      value: "q4_0",
+                                      label: "Compact (Q4_0 + Flash Attn)",
+                                      hint: speedHints.kv["q4_0"],
+                                    },
+                                  ]
+                                : [
+                                    {
+                                      value: "",
+                                      label: "Default (FP16)",
+                                      hint: speedHints.kv["f16"],
+                                    },
+                                    {
+                                      value: "q8_0",
+                                      label: "Balanced (Q8_0 + Flash Attn)",
+                                      hint: speedHints.kv["q8_0"],
+                                    },
+                                    {
+                                      value: "q4_0",
+                                      label: "Compact (Q4_0 + Flash Attn)",
+                                      hint: speedHints.kv["q4_0"],
+                                    },
+                                  ]
                           }
                         />
                         {cacheConflict && (
@@ -1906,6 +2357,377 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                 </div>
               </section>
 
+              {/* Section 2.6: Betelgeuse Tuning (Collapsed when default) */}
+              {isBetelgeuse && !form.formCustomCmd.trim() && (
+                <div className="rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
+                  <button
+                    type="button"
+                    aria-expanded={betelgeuseTuningOpen}
+                    onClick={() => setBetelgeuseTuningOpen((v) => !v)}
+                    className="w-full flex items-center justify-between gap-3 px-4 py-3 text-left hover:bg-[#131a27] transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <SlidersHorizontal className="w-3.5 h-3.5 text-[#7c879c] shrink-0" />
+                      <span className="text-xs font-medium text-[#dce4f2]">
+                        Betelgeuse tuning
+                      </span>
+                      <span className="text-[11px] text-[#687389] truncate">
+                        Profile, expert cache, BasinKV, DFlash-2 / Glimmer draft
+                        &amp; dashboard
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {betelgeuseTuningActiveCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-[#261e12] border border-[#f5a623]/30 text-[10px] font-mono text-[#f5b038]">
+                          {betelgeuseTuningActiveCount} active
+                        </span>
+                      )}
+                      <ChevronRight
+                        className={`w-4 h-4 text-[#7c879c] transition-transform ${
+                          betelgeuseTuningOpen
+                            ? "rotate-90 text-[#f5b038]"
+                            : ""
+                        }`}
+                      />
+                    </div>
+                  </button>
+
+                  {betelgeuseTuningOpen && (
+                    <div className="px-4 pb-4 pt-3 border-t border-[#1c2332] space-y-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                        <div>
+                          <label className="block text-xs text-[#8b95aa] mb-1.5">
+                            Execution Profile
+                          </label>
+                          <Select
+                            value={form.formBetelgeuseProfile}
+                            onChange={(val) =>
+                              patch({
+                                formBetelgeuseProfile:
+                                  val as "" | BetelgeuseProfile,
+                              })
+                            }
+                            options={[
+                              {
+                                value: "",
+                                label: `Auto (${betelgeuseAutoPreview.resolvedProfile})`,
+                              },
+                              {
+                                value: "qwen4-fast",
+                                label: "Qwen4 Fast (≤32K · legacy cache)",
+                              },
+                              {
+                                value: "qwen4-basinkv",
+                                label: "Qwen4 BasinKV (NVFP4 host KV · long ctx)",
+                              },
+                              {
+                                value: "glimmer",
+                                label: "Muse-Glimmer Packed (--glimmer-mode)",
+                              },
+                              {
+                                value: "generic",
+                                label: "Generic GGUF (standard bel-server)",
+                              },
+                            ]}
+                          />
+                        </div>
+
+                        {betelgeuseAutoPreview.resolvedProfile === "glimmer" ? (
+                          <div>
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              Glimmer Mode (--glimmer-mode)
+                            </label>
+                            <Select
+                              value={form.formBetelgeuseGlimmerMode}
+                              onChange={(val) =>
+                                patch({
+                                  formBetelgeuseGlimmerMode:
+                                    val as "" | BetelgeuseGlimmerMode,
+                                })
+                              }
+                              options={[
+                                {
+                                  value: "",
+                                  label: `Auto (${betelgeuseAutoPreview.autoGlimmerMode})`,
+                                },
+                                {
+                                  value: "agent",
+                                  label: "Agent · DFlash-2 mix (recommended)",
+                                },
+                                {
+                                  value: "da2",
+                                  label: "DA2 · Long / 1M context",
+                                },
+                                {
+                                  value: "solo",
+                                  label: "SoloSpec F16 adapter",
+                                },
+                                { value: "base", label: "Base (no drafter)" },
+                              ]}
+                            />
+                          </div>
+                        ) : (
+                          <div>
+                            <label className="block text-xs text-[#8b95aa] mb-1.5">
+                              MoE Expert Cache (--moe-cache-mib)
+                            </label>
+                            <input
+                              type="number"
+                              min={0}
+                              step={256}
+                              value={form.formBetelgeuseMoeCacheMib}
+                              onChange={(e) =>
+                                patch({
+                                  formBetelgeuseMoeCacheMib: e.target.value,
+                                })
+                              }
+                              placeholder={`Auto (${betelgeuseAutoPreview.autoMoeCacheMib} MiB)`}
+                              className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                            />
+                          </div>
+                        )}
+
+                        {betelgeuseAutoPreview.resolvedProfile !==
+                          "glimmer" && (
+                          <>
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                CPU Miss Share (--moe-cache-cpu-share)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                max={1}
+                                step={0.05}
+                                value={form.formBetelgeuseMoeCacheCpuShare}
+                                onChange={(e) =>
+                                  patch({
+                                    formBetelgeuseMoeCacheCpuShare:
+                                      e.target.value,
+                                  })
+                                }
+                                placeholder="0 (GPU upload default)"
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                BasinKV Host Cache (--kv-host-mib)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step={64}
+                                value={form.formBetelgeuseKvHostMib}
+                                onChange={(e) =>
+                                  patch({
+                                    formBetelgeuseKvHostMib: e.target.value,
+                                  })
+                                }
+                                placeholder={
+                                  betelgeuseAutoPreview.resolvedProfile ===
+                                  "qwen4-basinkv"
+                                    ? "256 (BasinKV auto)"
+                                    : "Disabled (or MiB)"
+                                }
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                Phase Prefill Min Tokens
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step={1024}
+                                value={form.formBetelgeusePrefillMinTokens}
+                                onChange={(e) =>
+                                  patch({
+                                    formBetelgeusePrefillMinTokens:
+                                      e.target.value,
+                                  })
+                                }
+                                placeholder={
+                                  betelgeuseAutoPreview.resolvedProfile ===
+                                  "qwen4-basinkv"
+                                    ? "Auto (32768 LONG)"
+                                    : "Auto (4096 FAST)"
+                                }
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                Phase Prefill uBatch (--prefill-ubatch)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step={512}
+                                value={form.formBetelgeusePrefillUbatch}
+                                onChange={(e) =>
+                                  patch({
+                                    formBetelgeusePrefillUbatch: e.target.value,
+                                  })
+                                }
+                                placeholder="Auto (2048 FAST / unset LONG)"
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+                          </>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-[#8b95aa] mb-1.5">
+                          Speculative Draft / Adapter GGUF
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <div className="flex-1 min-w-0">
+                            <Select
+                              value={form.formBetelgeuseDraft}
+                              onChange={(val) =>
+                                patch({ formBetelgeuseDraft: val })
+                              }
+                              options={[
+                                {
+                                  value: "__auto__",
+                                  label: model.detectedDraftPath
+                                    ? `Auto · ${model.detectedDraftPath.split(/[\\/]/).pop()} (${model.detectedDraftKind ?? "draft"})`
+                                    : "Auto (none detected)",
+                                },
+                                ...(model.availableDraftFiles ?? []).map(
+                                  (f) => ({
+                                    value: f.path,
+                                    label: `${f.fileName} (${f.kind}, ${formatBytes(f.sizeBytes)})`,
+                                  }),
+                                ),
+                                ...(form.formBetelgeuseDraft !== "__auto__" &&
+                                form.formBetelgeuseDraft !== "__disabled__" &&
+                                !(model.availableDraftFiles ?? []).some(
+                                  (f) => f.path === form.formBetelgeuseDraft,
+                                )
+                                  ? [
+                                      {
+                                        value: form.formBetelgeuseDraft,
+                                        label:
+                                          form.formBetelgeuseDraft
+                                            .split(/[\\/]/)
+                                            .pop() || form.formBetelgeuseDraft,
+                                      },
+                                    ]
+                                  : []),
+                                {
+                                  value: "__disabled__",
+                                  label: "Disabled (no speculative draft)",
+                                },
+                              ]}
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const picked = await openDialog({
+                                multiple: false,
+                                filters: [
+                                  {
+                                    name: "GGUF Draft Model",
+                                    extensions: ["gguf"],
+                                  },
+                                ],
+                              });
+                              if (typeof picked === "string" && picked.trim()) {
+                                patch({ formBetelgeuseDraft: picked.trim() });
+                              }
+                            }}
+                            className="px-3 py-2 rounded-lg bg-[#161d29] hover:bg-[#1e2636] border border-[#242e40] text-xs text-[#c5cfe0] shrink-0 cursor-pointer transition-colors"
+                          >
+                            Browse
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5 space-y-2.5">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={form.formBetelgeuseEnableDashboard}
+                          onClick={() =>
+                            patch({
+                              formBetelgeuseEnableDashboard:
+                                !form.formBetelgeuseEnableDashboard,
+                            })
+                          }
+                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
+                        >
+                          <div>
+                            <div className="text-xs font-medium text-[#e6ecf5]">
+                              Embedded /betelgeuse Web Dashboard
+                            </div>
+                            <p className="text-[11px] text-[#6e798f] mt-0.5">
+                              Serve Betelgeuse&apos;s live telemetry dashboard
+                              (omits <span className="font-mono">--no-webui</span>
+                              ). Off by default for minimal overhead.
+                            </p>
+                          </div>
+                          <span
+                            className={`w-9 h-5 rounded-full transition-colors p-0.5 flex items-center shrink-0 ${
+                              form.formBetelgeuseEnableDashboard
+                                ? "bg-[#f5a623]"
+                                : "bg-[#242d3e]"
+                            }`}
+                          >
+                            <span
+                              className={`w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${
+                                form.formBetelgeuseEnableDashboard
+                                  ? "translate-x-4"
+                                  : "translate-x-0"
+                              }`}
+                            />
+                          </span>
+                        </button>
+                        {form.formBetelgeuseEnableDashboard &&
+                          betelgeuseDashboardUrl && (
+                            <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1b2232] text-[11px]">
+                              <span className="text-[#7c879c] font-mono truncate">
+                                {betelgeuseDashboardUrl}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={
+                                  !routerStatus?.running ||
+                                  !isRunning ||
+                                  !model.betelgeuse?.enableDashboard
+                                }
+                                onClick={() =>
+                                  openUrl(betelgeuseDashboardUrl).catch(
+                                    () => {},
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#161d29] hover:bg-[#1e2738] border border-[#29354d] text-[#cfd8e8] hover:text-[#f5b038] transition-colors cursor-pointer shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+                                title={
+                                  !model.betelgeuse?.enableDashboard
+                                    ? "Save configuration and reload the model first"
+                                    : !routerStatus?.running || !isRunning
+                                      ? "Load the model while the router is running to open its dashboard"
+                                      : "Open Betelgeuse dashboard in your browser"
+                                }
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Open in browser</span>
+                              </button>
+                            </div>
+                          )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Section 2.5: RustingStrata Tuning (Collapsed when default) */}
               {isRustingStrata && !form.formCustomCmd.trim() && (
                 <div className="rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
@@ -2081,6 +2903,76 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                             />
                           </span>
                         </button>
+                      </div>
+
+                      <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5 space-y-2.5">
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={form.formStrataEnableWebui}
+                          onClick={() =>
+                            patch({
+                              formStrataEnableWebui:
+                                !form.formStrataEnableWebui,
+                            })
+                          }
+                          className="w-full flex items-center justify-between gap-3 text-left cursor-pointer"
+                        >
+                          <div>
+                            <div className="text-xs font-medium text-[#e6ecf5]">
+                              Embedded Web UI
+                            </div>
+                            <p className="text-[11px] text-[#6e798f] mt-0.5">
+                              Serve RustingStrata&apos;s built-in browser UI
+                              (omits <span className="font-mono">--no-webui</span>
+                              ). Off by default for minimal overhead.
+                            </p>
+                          </div>
+                          <span
+                            className={`w-9 h-5 rounded-full transition-colors p-0.5 flex items-center shrink-0 ${
+                              form.formStrataEnableWebui
+                                ? "bg-[#f5a623]"
+                                : "bg-[#242d3e]"
+                            }`}
+                          >
+                            <span
+                              className={`w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${
+                                form.formStrataEnableWebui
+                                  ? "translate-x-4"
+                                  : "translate-x-0"
+                              }`}
+                            />
+                          </span>
+                        </button>
+                        {form.formStrataEnableWebui && strataWebuiUrl && (
+                          <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1b2232] text-[11px]">
+                            <span className="text-[#7c879c] font-mono truncate">
+                              {strataWebuiUrl}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={
+                                !routerStatus?.running ||
+                                !isRunning ||
+                                !model.rustingstrata?.enableWebui
+                              }
+                              onClick={() =>
+                                openUrl(strataWebuiUrl).catch(() => {})
+                              }
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#161d29] hover:bg-[#1e2738] border border-[#29354d] text-[#cfd8e8] hover:text-[#f5b038] transition-colors cursor-pointer shrink-0 disabled:opacity-45 disabled:cursor-not-allowed"
+                              title={
+                                !model.rustingstrata?.enableWebui
+                                  ? "Save configuration and reload the model first"
+                                  : !routerStatus?.running || !isRunning
+                                    ? "Load the model while the router is running to open its Web UI"
+                                    : "Open RustingStrata Web UI in your browser"
+                              }
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                              <span>Open in browser</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
 
                       <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5 flex items-center justify-between gap-3 flex-wrap">

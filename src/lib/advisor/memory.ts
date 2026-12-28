@@ -5,6 +5,7 @@ export const LLM_FLAG_BACKENDS = new Set([
   "llama.cpp",
   "ik_llama.cpp",
   "rustingstrata",
+  "betelgeuse",
 ]);
 
 const RUSTINGSTRATA_SUPPORTED_ARCHS = new Set([
@@ -89,6 +90,7 @@ const KV_PRESET_MULTIPLIER: Record<"" | KvCachePreset, number> = {
   q5: 22 / 64,
   q4_0: 18 / 64,
   q2: 1 / 5.3,
+  nvfp4: 18 / 64,
   turbo4: 72 / 256,
   "turbo4-3": 61 / 256,
   turbo3: 50 / 256,

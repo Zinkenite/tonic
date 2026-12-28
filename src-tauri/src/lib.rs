@@ -253,6 +253,7 @@ async fn search_huggingface(
     sort: String,
     limit: u32,
     task_filter: Option<String>,
+    filters: Option<models::HfSearchFilters>,
 ) -> Result<Vec<HfModelSummary>, String> {
     models::search_huggingface(
         &state,
@@ -261,6 +262,7 @@ async fn search_huggingface(
         &sort,
         limit,
         task_filter.as_deref(),
+        filters.as_ref(),
     )
     .await
 }
@@ -665,6 +667,9 @@ pub fn run() {
             list_backends,
             advisor::advisor_trial,
             advisor::advisor_cancel_trial,
+            advisor::rustingstrata_get_calibration,
+            advisor::rustingstrata_calibrate,
+            advisor::rustingstrata_delete_calibration,
             probe_backend,
             install_backend_variant,
             uninstall_backend_variant,

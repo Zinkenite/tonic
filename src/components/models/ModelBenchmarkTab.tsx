@@ -68,6 +68,8 @@ import {
   type SystemSnapshot,
 } from "../../types";
 import { formatCtxShort } from "./modelUtils";
+import { RustingStrataCalibrationCard } from "./RustingStrataCalibrationCard";
+import { useStrataCalibrationRunner } from "../../lib/advisor/strataCalibrationRunner";
 
 export interface ModelBenchmarkTabProps {
   model: LocalModel;
@@ -588,7 +590,8 @@ export const ModelBenchmarkTab: React.FC<ModelBenchmarkTabProps> = ({
   }, [runner.revision, runner.lastCompletedKey, runner.lastCompletedRun, cacheKey]);
 
   const activeRun = runner.activeRun;
-  const busy = activeRun !== null;
+  const strataCalRunner = useStrataCalibrationRunner();
+  const busy = activeRun !== null || strataCalRunner.activeRun !== null;
   const isThisModelRun = activeRun?.modelId === model.id;
   const errorText = runner.errorsByKey[cacheKey] ?? "";
 
@@ -695,7 +698,7 @@ export const ModelBenchmarkTab: React.FC<ModelBenchmarkTabProps> = ({
       activeVariant,
       kvCache
         ? isRustingStrata
-          ? `${kvCache === "q2" ? "Q2" : kvCache === "q4_0" ? "Q4" : "Q8"} KV`
+          ? `${kvCache.replace("_0", "").toUpperCase()} KV`
           : `${kvCache.toUpperCase()} + FA`
         : activeFlash === false
           ? "FP16 (no-FA)"
@@ -955,6 +958,18 @@ export const ModelBenchmarkTab: React.FC<ModelBenchmarkTabProps> = ({
 
   return (
     <div className="mt-5 space-y-5">
+      {isRustingStrata && (
+        <RustingStrataCalibrationCard
+          model={model}
+          variant={formVariant || variant}
+          effectiveCtx={effectiveCtx}
+          kvCache={kvCache}
+          draftStrata={draftStrata}
+          benchmarkBusy={activeRun !== null}
+          insufficientRam={insufficientRam}
+        />
+      )}
+
       {/* ── 1. CONTROL BAR ─────────────────────────────────────────────── */}
       <section className="rounded-xl border border-[#222c3e] bg-[#101621] p-4 space-y-3">
         <div className="flex items-center justify-between gap-3 flex-wrap">

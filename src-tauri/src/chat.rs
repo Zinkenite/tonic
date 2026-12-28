@@ -346,11 +346,15 @@ fn build_openai_payload(
                 if supports_effort {
                     if is_effort_allowed("none") {
                         obj.insert("reasoning_effort".to_string(), serde_json::json!("none"));
-                    } else if let Some(lowest) = caps
-                        .and_then(|c| c.reasoning_effort_levels.first())
-                        .cloned()
-                    {
-                        obj.insert("reasoning_effort".to_string(), serde_json::json!(lowest));
+                    } else if is_effort_allowed("off") {
+                        obj.insert("reasoning_effort".to_string(), serde_json::json!("off"));
+                    } else if !supports_enable_thinking {
+                        if let Some(lowest) = caps
+                            .and_then(|c| c.reasoning_effort_levels.first())
+                            .cloned()
+                        {
+                            obj.insert("reasoning_effort".to_string(), serde_json::json!(lowest));
+                        }
                     }
                 }
                 // Universal sampler-level off switch in llama-server
@@ -364,7 +368,10 @@ fn build_openai_payload(
                     );
                 }
                 if let Some(effort) = requested_effort {
-                    if effort != "none" && is_effort_allowed(effort) {
+                    if !effort.eq_ignore_ascii_case("none")
+                        && !effort.eq_ignore_ascii_case("off")
+                        && is_effort_allowed(effort)
+                    {
                         obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
                     }
                 }
@@ -374,6 +381,7 @@ fn build_openai_payload(
                             "reasoning_budget_tokens".to_string(),
                             serde_json::json!(budget),
                         );
+                        obj.insert("thinking_budget".to_string(), serde_json::json!(budget));
                     }
                 }
             }
@@ -381,7 +389,8 @@ fn build_openai_payload(
                 if let Some(effort) = requested_effort {
                     if is_effort_allowed(effort) {
                         obj.insert("reasoning_effort".to_string(), serde_json::json!(effort));
-                        if effort.eq_ignore_ascii_case("none") {
+                        if effort.eq_ignore_ascii_case("none") || effort.eq_ignore_ascii_case("off")
+                        {
                             obj.insert("reasoning_budget_tokens".to_string(), serde_json::json!(0));
                         }
                     }
@@ -392,6 +401,9 @@ fn build_openai_payload(
                             "reasoning_budget_tokens".to_string(),
                             serde_json::json!(budget),
                         );
+                        if budget > 0 {
+                            obj.insert("thinking_budget".to_string(), serde_json::json!(budget));
+                        }
                     }
                 }
             }
@@ -1039,6 +1051,7 @@ mod tests {
             serde_json::json!(false)
         );
         assert_eq!(payload_off["reasoning_budget_tokens"], 0);
+        assert!(payload_off.get("thinking_budget").is_none());
         assert!(payload_off.get("reasoning_effort").is_none());
 
         req.params.enable_thinking = Some(true);
@@ -1049,6 +1062,87 @@ mod tests {
             serde_json::json!(true)
         );
         assert_eq!(payload_on["reasoning_budget_tokens"], 1024);
+        assert_eq!(payload_on["thinking_budget"], 1024);
+    }
+
+    #[test]
+    fn handles_qwen4_off_effort_without_conflict() {
+        let qwen4_caps = ModelCapabilities {
+            model_id: "qwen4".into(),
+            source: "live".into(),
+            architecture: Some("qwen4exp".into()),
+            context_length: Some(100000),
+            supports_thinking: true,
+            supports_enable_thinking: true,
+            supports_reasoning_effort: true,
+            reasoning_effort_levels: vec![
+                "off".into(),
+                "low".into(),
+                "high".into(),
+                "xhigh".into(),
+            ],
+            reasoning_effort_rejected: vec!["none".into()],
+            supports_system_role: true,
+            supports_vision: true,
+            default_sampling: Default::default(),
+        };
+
+        // Thinking Off -> enable_thinking=false + reasoning_effort="off" (never "low")
+        let req_off = ChatStreamRequest {
+            stream_id: "q4-off".into(),
+            model_id: "qwen4".into(),
+            params: ChatParams {
+                enable_thinking: Some(false),
+                reasoning_effort: Some("xhigh".into()),
+                ..Default::default()
+            },
+            messages: vec![],
+        };
+        let payload_off = build_openai_payload(&req_off, Some(&qwen4_caps));
+        assert_eq!(
+            payload_off["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(false)
+        );
+        assert_eq!(payload_off["reasoning_effort"], "off");
+        assert_eq!(payload_off["reasoning_budget_tokens"], 0);
+        assert!(payload_off.get("thinking_budget").is_none());
+
+        // Thinking On + stale effort="off" -> drops "off" to avoid template conflict
+        let req_on = ChatStreamRequest {
+            stream_id: "q4-on".into(),
+            model_id: "qwen4".into(),
+            params: ChatParams {
+                enable_thinking: Some(true),
+                reasoning_effort: Some("off".into()),
+                reasoning_budget_tokens: Some(512),
+                ..Default::default()
+            },
+            messages: vec![],
+        };
+        let payload_on = build_openai_payload(&req_on, Some(&qwen4_caps));
+        assert_eq!(
+            payload_on["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(true)
+        );
+        assert!(payload_on.get("reasoning_effort").is_none());
+        assert_eq!(payload_on["reasoning_budget_tokens"], 512);
+        assert_eq!(payload_on["thinking_budget"], 512);
+
+        // Thinking Auto + effort="off" -> sends reasoning_effort="off" + budget 0 (no thinking_budget)
+        let req_auto_off = ChatStreamRequest {
+            stream_id: "q4-auto-off".into(),
+            model_id: "qwen4".into(),
+            params: ChatParams {
+                enable_thinking: None,
+                reasoning_effort: Some("off".into()),
+                ..Default::default()
+            },
+            messages: vec![],
+        };
+        let payload_auto_off = build_openai_payload(&req_auto_off, Some(&qwen4_caps));
+        assert_eq!(payload_auto_off["reasoning_effort"], "off");
+        assert_eq!(payload_auto_off["reasoning_budget_tokens"], 0);
+        assert!(payload_auto_off.get("thinking_budget").is_none());
     }
 
     #[test]

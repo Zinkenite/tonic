@@ -18,8 +18,10 @@ const RUSTINGSTRATA_SUPPORTED_ARCHS = new Set([
   "sensenova_loop",
   "flint",
   "kazet",
+  "spark11",
   "gemma4",
   "deepseek41",
+  "glm5-next",
   "glm5_next",
   "hy_v4_flash",
   "kolibri1",
@@ -29,15 +31,19 @@ const RUSTINGSTRATA_SUPPORTED_ARCHS = new Set([
   "raon1",
   "nemotron_h_moe",
   "nemochonk",
+  "muse-glimmer",
 ]);
 
 const RUSTINGSTRATA_NATIVE_CTX_ARCHS = new Set([
   "kazet",
+  "spark11",
   "inkling2",
   "inkling2_loop",
   "hy_v4_flash",
+  "glm5-next",
   "glm5_next",
   "deepseek41",
+  "kolibri1",
   "gemma4",
 ]);
 
@@ -80,8 +86,15 @@ export function budget(system: SystemSnapshot | null, cpu = false) {
 const KV_PRESET_MULTIPLIER: Record<"" | KvCachePreset, number> = {
   "": 1.0,
   q8_0: 34 / 64,
+  q5: 22 / 64,
   q4_0: 18 / 64,
   q2: 1 / 5.3,
+  turbo4: 72 / 256,
+  "turbo4-3": 61 / 256,
+  turbo3: 50 / 256,
+  "turbo4-2": 53 / 256,
+  "turbo3-2": 42 / 256,
+  turbo2: 34 / 256,
 };
 
 export function getTotalVramBytes(system: SystemSnapshot | null): number {
@@ -185,8 +198,19 @@ export function memoryFor(
     const value = flag.exec(args)?.[1]?.toLowerCase();
     if (value === "f16" || value === "bf16") return 1;
     if (value === "q8_0" || value === "q8") return KV_PRESET_MULTIPLIER.q8_0;
+    if (value === "q5") return KV_PRESET_MULTIPLIER.q5;
     if (value === "q4_0" || value === "q4") return KV_PRESET_MULTIPLIER.q4_0;
     if (value === "q2") return KV_PRESET_MULTIPLIER.q2;
+    if (
+      value === "turbo4" ||
+      value === "turbo4-3" ||
+      value === "turbo3" ||
+      value === "turbo4-2" ||
+      value === "turbo3-2" ||
+      value === "turbo2"
+    ) {
+      return KV_PRESET_MULTIPLIER[value];
+    }
     return KV_PRESET_MULTIPLIER[kvPreset];
   };
   const kvScale = isRustingStrata

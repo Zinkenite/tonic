@@ -149,30 +149,66 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
 }) => {
   const scrollRef = useRef<HTMLDivElement>(null);
   const stuckToBottomRef = useRef(true);
+  const isProgrammaticScrollRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
 
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      const el = scrollRef.current;
+      stuckToBottomRef.current = false;
+      isProgrammaticScrollRef.current = false;
+      if (el && el.scrollHeight > el.clientHeight + 4 && messages.length > 0) {
+        setShowJumpBottom(true);
+      }
+    }
+  };
+
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
-    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = dist < 80;
-    stuckToBottomRef.current = nearBottom;
-    setShowJumpBottom(!nearBottom && messages.length > 0);
+
+    const currentTop = el.scrollTop;
+    const prevTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+
+    if (isProgrammaticScrollRef.current) {
+      isProgrammaticScrollRef.current = false;
+      return;
+    }
+
+    const distFromBottom = el.scrollHeight - currentTop - el.clientHeight;
+    const scrollingUp = currentTop < prevTop;
+
+    if (scrollingUp) {
+      stuckToBottomRef.current = false;
+    } else if (distFromBottom <= 24) {
+      stuckToBottomRef.current = true;
+    }
+
+    setShowJumpBottom(
+      !stuckToBottomRef.current && distFromBottom > 24 && messages.length > 0
+    );
   };
 
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || !stuckToBottomRef.current) return;
+    const maxTop = el.scrollHeight - el.clientHeight;
+    if (maxTop <= el.scrollTop) return;
+    isProgrammaticScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
   }, [messages, streamStatus]);
 
   const scrollToBottom = () => {
     const el = scrollRef.current;
     if (!el) return;
     stuckToBottomRef.current = true;
+    isProgrammaticScrollRef.current = false;
     setShowJumpBottom(false);
     el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
   };
@@ -256,6 +292,7 @@ export const ChatMessageList: React.FC<ChatMessageListProps> = ({
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onWheel={handleWheel}
         className="h-full overflow-y-auto px-4 sm:px-6 py-6"
       >
         <div className="max-w-3xl mx-auto space-y-6 pb-4">

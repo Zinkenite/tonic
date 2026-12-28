@@ -948,6 +948,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
         {/* Bottom Composer */}
         <ChatComposer
+          isActive={isActive}
           value={draftInput}
           onChange={setDraftInput}
           images={draftImages}

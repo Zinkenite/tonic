@@ -202,7 +202,7 @@ function formatTrialCommand(
   filePath: string,
   opts: {
     ctx: number;
-    cache: "f16" | "q8_0" | "q4_0" | "q2";
+    cache: "f16" | KvCachePreset;
     flash?: boolean;
     gpuLayers?: number;
     threads?: number;
@@ -230,9 +230,9 @@ function formatTrialCommand(
         ? "q8"
         : opts.cache === "q4_0"
           ? "q4"
-          : opts.cache === "q2"
-            ? "q2"
-            : "f16";
+          : opts.cache === "f16"
+            ? "f16"
+            : opts.cache;
     const isCpu = opts.gpuLayers === 0;
     const parts = [
       "rustingstrata bench",
@@ -553,7 +553,7 @@ export async function startBenchmarkRun(
     label: string,
     opts: {
       variant: string;
-      cache: "f16" | "q8_0" | "q4_0" | "q2";
+      cache: "f16" | KvCachePreset;
       flash?: boolean;
       gpuLayers?: number;
       threads?: number;
@@ -712,12 +712,12 @@ export async function startBenchmarkRun(
   try {
     // ── MODE 1: QUICK CHECK (Current Draft Configuration) ──────────────────
     if (mode === "quick") {
-      const draftCache: "f16" | "q8_0" | "q4_0" | "q2" =
-        draft?.kvCache === "q8_0" ||
-        draft?.kvCache === "q4_0" ||
-        (isRustingStrata && draft?.kvCache === "q2")
+      const draftCache: "f16" | KvCachePreset =
+        draft?.kvCache === "q8_0" || draft?.kvCache === "q4_0"
           ? draft.kvCache
-          : "f16";
+          : isRustingStrata && draft?.kvCache
+            ? draft.kvCache
+            : "f16";
       const timing = await runSingle("Current Draft", {
         variant: effectiveVariant,
         cache: draftCache,
@@ -779,12 +779,12 @@ export async function startBenchmarkRun(
 
     // ── MODE 2: CONTEXT SCALING SWEEP ──────────────────────────────────────
     if (mode === "scaling") {
-      const draftCache: "f16" | "q8_0" | "q4_0" | "q2" =
-        draft?.kvCache === "q8_0" ||
-        draft?.kvCache === "q4_0" ||
-        (isRustingStrata && draft?.kvCache === "q2")
+      const draftCache: "f16" | KvCachePreset =
+        draft?.kvCache === "q8_0" || draft?.kvCache === "q4_0"
           ? draft.kvCache
-          : "f16";
+          : isRustingStrata && draft?.kvCache
+            ? draft.kvCache
+            : "f16";
       const points: ContextScalingPoint[] = [];
 
       for (const d of scalingDepths) {

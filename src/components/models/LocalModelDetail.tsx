@@ -52,6 +52,7 @@ import {
   type BenchmarkSuiteResult,
 } from "../../lib/advisor/benchmark";
 import { useBenchmarkRunner } from "../../lib/advisor/benchmarkRunner";
+import { useStrataCalibrationRunner } from "../../lib/advisor/strataCalibrationRunner";
 import {
   FIT_BADGE_CLASSES,
   GLOBAL_MODE_LABELS,
@@ -71,6 +72,7 @@ import {
   type ModelConcurrency,
   type ModelOverride,
   type RouterStatus,
+  type RustingStrataCalibrationInfo,
   type RustingStrataGpuBackend,
   type RustingStrataOptions,
   type RustingStrataPleRows,
@@ -490,12 +492,42 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
   const [idCopied, setIdCopied] = useState(false);
   const [yamlCopied, setYamlCopied] = useState(false);
   const benchmarkRunner = useBenchmarkRunner();
+  const strataCalRunner = useStrataCalibrationRunner();
   const isBenchmarkRunningThisModel =
     benchmarkRunner.activeRun?.modelId === model.id;
+  const isStrataCalibratingThisModel =
+    strataCalRunner.activeRun?.modelId === model.id;
+  const [strataCalibration, setStrataCalibration] =
+    useState<RustingStrataCalibrationInfo | null>(null);
 
   useEffect(() => {
     setBenchmarkSuite(null);
   }, [model.id, form.formBackend]);
+
+  useEffect(() => {
+    if (form.formBackend !== "rustingstrata" || model.format !== "GGUF") {
+      setStrataCalibration(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .rustingstrataGetCalibration(model.id, form.formStrataGpuBackend || null)
+      .then((res) => {
+        if (!cancelled) setStrataCalibration(res);
+      })
+      .catch(() => {
+        if (!cancelled) setStrataCalibration(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    model.id,
+    model.format,
+    form.formBackend,
+    form.formStrataGpuBackend,
+    strataCalRunner.revision,
+  ]);
 
   const speedHints = getDropdownSpeedHints(
     LLM_FLAG_BACKENDS.has(form.formBackend) && !form.formCustomCmd.trim()
@@ -1147,14 +1179,21 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                       title="Unsaved changes"
                     />
                   )}
-                  {tab.id === "benchmark" && isBenchmarkRunningThisModel && (
-                    <span
-                      className="w-1.5 h-1.5 rounded-full bg-[#f5a623] animate-pulse"
-                      title="Benchmark running"
-                    />
-                  )}
+                  {tab.id === "benchmark" &&
+                    (isBenchmarkRunningThisModel ||
+                      isStrataCalibratingThisModel) && (
+                      <span
+                        className="w-1.5 h-1.5 rounded-full bg-[#f5a623] animate-pulse"
+                        title={
+                          isStrataCalibratingThisModel
+                            ? "Calibration running"
+                            : "Benchmark running"
+                        }
+                      />
+                    )}
                   {tab.id === "benchmark" &&
                     !isBenchmarkRunningThisModel &&
+                    !isStrataCalibratingThisModel &&
                     activeBenchmark && (
                       <span className="px-1.5 py-0.2 rounded bg-[#161e2b] border border-[#243045] text-[10px] font-mono text-[#9aa4b8]">
                         {activeBenchmark.bestDecode.toFixed(1)} t/s
@@ -1486,6 +1525,11 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                                     hint: speedHints.kv["q8_0"],
                                   },
                                   {
+                                    value: "q5",
+                                    label: "Medium (Q5)",
+                                    hint: speedHints.kv["q5"],
+                                  },
+                                  {
                                     value: "q4_0",
                                     label: "Compact (Q4)",
                                     hint: speedHints.kv["q4_0"],
@@ -1495,6 +1539,32 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                                     label: "Ultra-compact (Q2)",
                                     hint: speedHints.kv["q2"],
                                   },
+                                  {
+                                    value: "turbo4",
+                                    label: "TurboQuant 4-bit (turbo4)",
+                                    hint: speedHints.kv["turbo4"],
+                                  },
+                                  {
+                                    value: "turbo3",
+                                    label: "TurboQuant 3-bit (turbo3)",
+                                    hint: speedHints.kv["turbo3"],
+                                  },
+                                  {
+                                    value: "turbo2",
+                                    label: "TurboQuant 2-bit (turbo2)",
+                                    hint: speedHints.kv["turbo2"],
+                                  },
+                                  ...(form.formKvCache &&
+                                  (form.formKvCache === "turbo4-3" ||
+                                    form.formKvCache === "turbo4-2" ||
+                                    form.formKvCache === "turbo3-2")
+                                    ? [
+                                        {
+                                          value: form.formKvCache,
+                                          label: `TurboQuant (${form.formKvCache})`,
+                                        },
+                                      ]
+                                    : []),
                                 ]
                               : [
                                   {
@@ -2009,6 +2079,75 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                                   : "translate-x-0"
                               }`}
                             />
+                          </span>
+                        </button>
+                      </div>
+
+                      <div className="rounded-xl bg-[#111620] border border-[#1e2636] p-3.5 flex items-center justify-between gap-3 flex-wrap">
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium text-[#e6ecf5]">
+                              Engine Auto-Calibration
+                            </span>
+                            {isStrataCalibratingThisModel ? (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[#261e12] text-[#f5b038] border border-[#f5a623]/30">
+                                Running…
+                              </span>
+                            ) : strataCalibration?.exists &&
+                              !strataCalibration.staleSize ? (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-500/12 text-emerald-300 border border-emerald-500/25">
+                                Calibrated
+                              </span>
+                            ) : strataCalibration?.staleSize ? (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-amber-500/12 text-amber-300 border border-amber-500/25">
+                                Stale
+                              </span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-[#18202e] text-[#8b95aa] border border-[#253046]">
+                                Not calibrated
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[#6e798f]">
+                            {strataCalibration?.exists &&
+                            !strataCalibration.staleSize ? (
+                              <>
+                                Auto-applied on launch
+                                {strataCalibration.chunk != null && (
+                                  <span className="font-mono text-[#aeb8cb]">
+                                    {" "}
+                                    · chunk {strataCalibration.chunk}
+                                  </span>
+                                )}
+                                {strataCalibration.mtp != null && (
+                                  <span className="font-mono text-[#aeb8cb]">
+                                    {" "}
+                                    · mtp {strataCalibration.mtp}
+                                  </span>
+                                )}
+                                {strataCalibration.threads != null && (
+                                  <span className="font-mono text-[#aeb8cb]">
+                                    {" "}
+                                    · {strataCalibration.threads}T
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              "Run rustingstrata calibrate once to auto-tune chunk, MTP, threads & AVX-VNNI."
+                            )}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onChangeDetailTab("benchmark")}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#18202e] hover:bg-[#222d40] border border-[#28344a] text-[11px] font-medium text-[#dce4f2] transition-colors cursor-pointer shrink-0"
+                        >
+                          <span>
+                            {isStrataCalibratingThisModel
+                              ? "View Progress"
+                              : strataCalibration?.exists
+                                ? "Manage Calibration"
+                                : "Calibrate…"}
                           </span>
                         </button>
                       </div>

@@ -9,8 +9,9 @@ use std::io::{BufReader, Cursor, Read, Seek};
 use std::path::Path;
 use std::sync::OnceLock;
 
-const CANONICAL_EFFORT_ORDER: &[&str] =
-    &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+const CANONICAL_EFFORT_ORDER: &[&str] = &[
+    "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1258,6 +1259,28 @@ mod tests {
         assert_eq!(caps.reasoning_effort_rejected, vec!["none"]);
         assert!(!caps.is_effort_supported("none"));
         assert!(caps.is_effort_supported("low"));
+    }
+
+    #[test]
+    fn analyzes_qwen4_enable_thinking_and_off_effort_template() {
+        let tpl = r#"
+{%- set enable_thinking = enable_thinking | default(none) -%}
+{%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- if reasoning_effort is not none and reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}
+    {{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort) -}}
+{%- endif -%}
+"#;
+        let caps = analyze_chat_template("qwen4", tpl);
+        assert!(caps.supports_thinking);
+        assert!(caps.supports_enable_thinking);
+        assert!(caps.supports_reasoning_effort);
+        assert_eq!(
+            caps.reasoning_effort_levels,
+            vec!["off", "low", "high", "xhigh"]
+        );
+        assert_eq!(caps.reasoning_effort_rejected, vec!["none"]);
+        assert!(caps.is_effort_supported("off"));
+        assert!(!caps.is_effort_supported("none"));
     }
 
     #[test]

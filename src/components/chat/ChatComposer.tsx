@@ -3,6 +3,7 @@ import { ArrowUp, ImagePlus, Square, X } from "lucide-react";
 import type { ChatImageAttachment, ChatParams, LocalModel } from "../../types";
 
 interface ChatComposerProps {
+  isActive?: boolean;
   value: string;
   onChange: (value: string) => void;
   images: ChatImageAttachment[];
@@ -39,6 +40,7 @@ function readFilesAsAttachments(files: File[]): Promise<ChatImageAttachment[]> {
 }
 
 export const ChatComposer: React.FC<ChatComposerProps> = ({
+  isActive = true,
   value,
   onChange,
   images,
@@ -58,8 +60,16 @@ export const ChatComposer: React.FC<ChatComposerProps> = ({
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
-  }, [value]);
+    const scrollHeight = el.scrollHeight;
+    if (scrollHeight === 0) {
+      el.style.height = "";
+      el.style.overflowY = "hidden";
+      return;
+    }
+    const nextHeight = Math.min(scrollHeight, 200);
+    el.style.height = `${nextHeight}px`;
+    el.style.overflowY = scrollHeight > 200 ? "auto" : "hidden";
+  }, [value, isActive]);
 
   const canSend =
     !disabled && !streaming && (value.trim().length > 0 || images.length > 0);

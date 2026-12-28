@@ -1,7 +1,17 @@
 export type ConcurrencyMode = "single" | "byTask" | "concurrent";
 export type ModelConcurrency = "auto" | "coexist" | "exclusive";
 export type GpuFitMode = "auto" | "off";
-export type KvCachePreset = "q8_0" | "q4_0" | "q2";
+export type KvCachePreset =
+  | "q8_0"
+  | "q5"
+  | "q4_0"
+  | "q2"
+  | "turbo4"
+  | "turbo4-3"
+  | "turbo3"
+  | "turbo4-2"
+  | "turbo3-2"
+  | "turbo2";
 export type RustingStrataGpuBackend = "cuda" | "vulkan" | "hip";
 export type RustingStrataPleRows = "auto" | "ram" | "disk";
 export type AudioCppComputeBackend = "cuda" | "vulkan" | "cpu" | "cpu-optimized" | "hip";
@@ -13,6 +23,49 @@ export interface RustingStrataOptions {
   mtpDrafts?: number | null;
   pleRows?: RustingStrataPleRows | null;
   arena?: boolean | null;
+}
+
+export interface RustingStrataCalibrationInfo {
+  exists: boolean;
+  path: string;
+  backend: string;
+  schema?: number | null;
+  arch?: string | null;
+  gpu?: string | null;
+  ctx?: number | null;
+  bytes?: number | null;
+  staleSize: boolean;
+  chunk?: number | null;
+  mtp?: number | null;
+  shortThreshold?: number | null;
+  threads?: number | null;
+  avxVnni?: number | null;
+  prefillTokS?: number | null;
+  decodeTokS?: number | null;
+  score?: number | null;
+  samplesUsed?: number | null;
+  stopReason?: string | null;
+  elapsedMs?: number | null;
+  modifiedAt?: number | null;
+}
+
+export interface RustingStrataCalibrateRequest {
+  modelId: string;
+  variant: string;
+  ctx?: number | null;
+  kv?: string | null;
+  gpuBackend?: RustingStrataGpuBackend | null;
+  vramMarginMb?: number | null;
+  pleRows?: RustingStrataPleRows | null;
+  arena?: boolean | null;
+  samples?: number | null;
+  minutes?: number | null;
+  tasks?: string[] | null;
+}
+
+export interface RustingStrataCalibrationProgressEvent {
+  modelId: string;
+  line: string;
 }
 
 export interface AudioCppOptions {
@@ -263,6 +316,20 @@ export interface ModelOverride {
   preloadOnStart: boolean;
 }
 
+export type HfArchitectureMode = "any" | "moe" | "dense";
+
+export interface HfSearchFilters {
+  architectureMode?: HfArchitectureMode;
+  minParamsB?: number | null;
+  maxParamsB?: number | null;
+  minContext?: number | null;
+  author?: string | null;
+  hideGated?: boolean;
+  updatedWithinDays?: number | null;
+  requireThinking?: boolean;
+  requireTools?: boolean;
+}
+
 export interface HfModelSummary {
   id: string;
   author: string;
@@ -274,6 +341,12 @@ export interface HfModelSummary {
   inferredBackend: string;
   inferredTask: string;
   gated?: boolean;
+  architecture?: string | null;
+  isMoe?: boolean | null;
+  totalParams?: number | null;
+  contextLength?: number | null;
+  supportsThinking?: boolean;
+  supportsTools?: boolean;
 }
 
 export type HfFileRole = "model" | "mmproj" | "auxiliary" | "bundle";

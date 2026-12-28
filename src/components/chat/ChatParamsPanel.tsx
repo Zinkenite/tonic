@@ -44,6 +44,7 @@ const SYSTEM_PRESETS = [
 ];
 
 const EFFORT_LABELS: Record<string, string> = {
+  off: "Off",
   none: "None",
   minimal: "Minimal",
   low: "Low",
@@ -163,12 +164,15 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
     capsReady?.supportsReasoningEffort && effortLevels.length > 0
   );
   const supportsThinking = capsReady ? capsReady.supportsThinking : true;
-  const effortAllowsNone =
-    supportsEffort &&
-    effortLevels.some((l) => l.toLowerCase() === "none") &&
-    !(capsReady?.reasoningEffortRejected ?? []).some(
-      (r) => r.toLowerCase() === "none"
-    );
+  const effortOffLevel = supportsEffort
+    ? effortLevels.find(
+        (l) =>
+          (l.toLowerCase() === "none" || l.toLowerCase() === "off") &&
+          !(capsReady?.reasoningEffortRejected ?? []).some(
+            (r) => r.toLowerCase() === l.toLowerCase()
+          )
+      ) ?? null
+    : null;
 
   const staleEffort = Boolean(
     effortValue &&
@@ -218,8 +222,8 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
       if (capsReady.supportsEnableThinking) {
         return "Uses template toggle (enable_thinking = false) + token budget = 0.";
       }
-      if (effortAllowsNone) {
-        return "Sets reasoning effort to none + token budget = 0.";
+      if (effortOffLevel) {
+        return `Sets reasoning effort to ${effortOffLevel} + token budget = 0.`;
       }
       if (supportsEffort) {
         const lowest = effortLevels[0] ?? "low";
@@ -234,7 +238,7 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
       return "Model uses reasoning effort levels. Auto uses the template default.";
     }
     return "Overrides reasoning mode for this model. Auto uses its default.";
-  }, [capsReady, thinkingValue, effortAllowsNone, supportsEffort, effortLevels]);
+  }, [capsReady, thinkingValue, effortOffLevel, supportsEffort, effortLevels]);
 
   const effortOptions = useMemo(
     () => [
@@ -493,6 +497,9 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                   size="md"
                 />
               )}
+              <p className="text-[11px] text-[#6c778c]">
+                How deeply the model reasons before answering.
+              </p>
             </div>
           )}
 
@@ -558,6 +565,9 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
               </button>
             ))}
           </div>
+          <p className="text-[11px] text-[#6c778c]">
+            Sets persistent behavior and tone for this chat.
+          </p>
           {capsReady && !capsReady.supportsSystemRole && (
             <p className="text-[11px] text-amber-300/90">
               This model&apos;s chat template reports no native system role.
@@ -581,7 +591,7 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
             max={2}
             step={0.05}
             fallbackValue={0.7}
-            helpText="Auto uses the model/server default. Lower is more deterministic."
+            helpText="Controls randomness. Lower is more focused and deterministic."
             onChange={(v) => onChange({ ...params, temperature: v })}
           />
 
@@ -593,6 +603,7 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
             max={1}
             step={0.05}
             fallbackValue={0.95}
+            helpText="Limits choices to the smallest set of tokens summing to P."
             onChange={(v) => onChange({ ...params, topP: v })}
           />
 
@@ -630,6 +641,9 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
               placeholder="Auto (unlimited)"
               className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#222c3e] focus:border-[#f5a623]/50 outline-none text-xs font-mono text-[#e6ecf5] placeholder:text-[#616c82]"
             />
+            <p className="text-[11px] text-[#6c778c]">
+              Caps total generated tokens per reply, including thinking.
+            </p>
           </div>
         </section>
 
@@ -704,8 +718,8 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                   className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#222c3e] focus:border-[#f5a623]/50 outline-none text-xs font-mono text-[#e6ecf5] placeholder:text-[#616c82]"
                 />
                 <p className="text-[11px] text-[#6c778c]">
-                  Max reasoning tokens before llama-server wraps up thinking (0
-                  = none).
+                  Caps reasoning tokens before wrapping up (0 = off on
+                  llama.cpp).
                 </p>
               </div>
 
@@ -717,6 +731,7 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                 max={1}
                 step={0.01}
                 fallbackValue={0.05}
+                helpText="Drops tokens below this fraction of the top token's probability."
                 onChange={(v) => onChange({ ...params, minP: v })}
               />
 
@@ -766,6 +781,9 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                   }
                   className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#222c3e] focus:border-[#f5a623]/50 outline-none text-xs font-mono text-[#e6ecf5] placeholder:text-[#616c82]"
                 />
+                <p className="text-[11px] text-[#6c778c]">
+                  Limits each step to the K most likely tokens (0 = disabled).
+                </p>
               </div>
 
               <NullableSlider
@@ -776,6 +794,7 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                 max={2}
                 step={0.05}
                 fallbackValue={1.1}
+                helpText="Penalizes recently used tokens to reduce repetition."
                 onChange={(v) => onChange({ ...params, repeatPenalty: v })}
               />
 
@@ -788,6 +807,7 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                 step={0.1}
                 fallbackValue={0}
                 decimals={1}
+                helpText="Encourages new topics by penalizing tokens already used."
                 onChange={(v) => onChange({ ...params, presencePenalty: v })}
               />
 
@@ -825,6 +845,9 @@ export const ChatParamsPanel: React.FC<ChatParamsPanelProps> = ({
                   placeholder="Random"
                   className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#222c3e] focus:border-[#f5a623]/50 outline-none text-xs font-mono text-[#e6ecf5] placeholder:text-[#616c82]"
                 />
+                <p className="text-[11px] text-[#6c778c]">
+                  Fixes the RNG seed for repeatable outputs.
+                </p>
               </div>
             </div>
           )}

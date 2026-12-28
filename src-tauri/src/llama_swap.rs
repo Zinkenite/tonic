@@ -531,8 +531,10 @@ fn build_rustingstrata_server_cmd(
         if !extra_args_has_flag(&m.extra_args, &["--kv", "--k", "--v"]) {
             let mapped = match kv {
                 "q8_0" => Some("q8"),
+                "q5" => Some("q5"),
                 "q4_0" => Some("q4"),
                 "q2" => Some("q2"),
+                "turbo4" | "turbo4-3" | "turbo3" | "turbo4-2" | "turbo3-2" | "turbo2" => Some(kv),
                 _ => None,
             };
             if let Some(kv_flag) = mapped {

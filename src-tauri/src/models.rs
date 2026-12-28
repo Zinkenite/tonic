@@ -61,6 +61,55 @@ pub struct LocalModel {
     pub backend_note: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HfSearchFilters {
+    /// "any" | "moe" | "dense"
+    #[serde(default)]
+    pub architecture_mode: Option<String>,
+    /// Minimum parameter count in billions (e.g. 4.0)
+    #[serde(default)]
+    pub min_params_b: Option<f64>,
+    /// Maximum parameter count in billions (e.g. 35.0)
+    #[serde(default)]
+    pub max_params_b: Option<f64>,
+    /// Minimum context length in tokens (e.g. 32768, 131072)
+    #[serde(default)]
+    pub min_context: Option<u64>,
+    /// Optional author/org filter (e.g. "unsloth", "bartowski")
+    #[serde(default)]
+    pub author: Option<String>,
+    /// Exclude gated models
+    #[serde(default)]
+    pub hide_gated: bool,
+    /// Only include models updated within the last N days
+    #[serde(default)]
+    pub updated_within_days: Option<u32>,
+    /// Only include models with thinking / reasoning support
+    #[serde(default)]
+    pub require_thinking: bool,
+    /// Only include models with tool-calling support
+    #[serde(default)]
+    pub require_tools: bool,
+}
+
+impl HfSearchFilters {
+    fn has_post_filters(&self, format_filter: &str) -> bool {
+        let is_gguf_scope = matches!(format_filter, "gguf" | "all");
+        let arch_active = is_gguf_scope
+            && matches!(
+                self.architecture_mode.as_deref(),
+                Some("moe") | Some("dense")
+            );
+        self.hide_gated
+            || self.updated_within_days.is_some()
+            || arch_active
+            || (is_gguf_scope && self.min_context.is_some())
+            || (is_gguf_scope && self.require_thinking)
+            || (is_gguf_scope && self.require_tools)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HfModelSummary {
@@ -75,6 +124,18 @@ pub struct HfModelSummary {
     pub inferred_task: String,
     #[serde(default)]
     pub gated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_moe: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_params: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<u64>,
+    #[serde(default)]
+    pub supports_thinking: bool,
+    #[serde(default)]
+    pub supports_tools: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,36 +389,37 @@ pub async fn search_huggingface(
     state: &AppState,
     query: &str,
     format_filter: &str, // "gguf" | "audiocpp" | "onnx" | "whisper" | "all"
-    sort: &str,          // "downloads" | "likes" | "lastModified"
+    sort: &str,          // "downloads" | "likes" | "lastModified" | "trendingScore"
     limit: u32,
     task_filter: Option<&str>, // "all" | "chat" | "vision" | "stt" | "audio" | "image" | "embed"
+    filters: Option<&HfSearchFilters>,
 ) -> Result<Vec<HfModelSummary>, String> {
     let format_filter = match format_filter.trim() {
         "audio.cpp" | "audio-cpp" | "audiocpp" => "audiocpp",
         other => other,
     };
+    let active_filters = filters.cloned().unwrap_or_default();
     let effective_sort = if format_filter == "whisper" && sort == "downloads" {
         "likes"
     } else {
         sort
     };
-    let mut url = format!(
-        "https://huggingface.co/api/models?limit={}&sort={}&direction=-1&expand[]=author&expand[]=downloads&expand[]=likes&expand[]=pipeline_tag&expand[]=library_name&expand[]=tags&expand[]=lastModified&expand[]=gated",
-        limit.min(100),
-        effective_sort
+    let fetch_limit =
+        if active_filters.has_post_filters(format_filter) || format_filter == "whisper" {
+            limit.saturating_mul(3).clamp(48, 100)
+        } else {
+            limit.min(100)
+        };
+    let expand_gguf = matches!(format_filter, "gguf" | "all");
+    let url = build_hf_search_url(
+        query,
+        format_filter,
+        effective_sort,
+        fetch_limit,
+        task_filter,
+        &active_filters,
+        expand_gguf,
     );
-    if let Some(search_term) = build_hf_search_query(query, format_filter) {
-        url.push_str(&format!("&search={}", urlencoding(&search_term)));
-    }
-    match format_filter {
-        "gguf" => url.push_str("&filter=gguf"),
-        "onnx" => url.push_str("&filter=onnx"),
-        "audiocpp" => url.push_str("&author=audio-cpp"),
-        _ => {}
-    }
-    if let Some(pipeline_tag) = hf_pipeline_tag_for_task(task_filter, format_filter) {
-        url.push_str(&format!("&pipeline_tag={}", pipeline_tag));
-    }
 
     let token = state
         .settings
@@ -387,24 +449,39 @@ pub async fn search_huggingface(
         });
     }
 
+    let now = chrono::Utc::now();
     let items: Vec<HfApiModel> = resp.json().await.map_err(|e| e.to_string())?;
     let mut summaries: Vec<HfModelSummary> = items
         .into_iter()
         .map(|m| {
             let tags = m.tags.unwrap_or_default();
-            let arch = extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref());
+            let arch =
+                extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref()).map(str::to_string);
             let (inferred_backend, inferred_task) = infer_hf_backend_and_task_with_meta(
                 &m.id,
                 m.pipeline_tag.as_deref(),
                 m.library_name.as_deref(),
                 &tags,
-                arch,
+                arch.as_deref(),
                 None,
             );
             let author = m
                 .author
                 .unwrap_or_else(|| m.id.split('/').next().unwrap_or("community").to_string());
             let gated = parse_hf_gated(m.gated.as_ref());
+            let is_moe = classify_hf_moe(&m.id, arch.as_deref(), &tags);
+            let total_params = m
+                .gguf
+                .as_ref()
+                .and_then(|v| v.get("total"))
+                .and_then(|v| v.as_u64());
+            let context_length = m
+                .gguf
+                .as_ref()
+                .and_then(|v| v.get("context_length"))
+                .and_then(|v| v.as_u64());
+            let supports_thinking = detect_hf_thinking(&m.id, &tags, m.gguf.as_ref());
+            let supports_tools = detect_hf_tools(&tags, m.gguf.as_ref());
             HfModelSummary {
                 id: m.id,
                 author,
@@ -416,18 +493,30 @@ pub async fn search_huggingface(
                 inferred_backend,
                 inferred_task,
                 gated,
+                architecture: arch,
+                is_moe,
+                total_params,
+                context_length,
+                supports_thinking,
+                supports_tools,
             }
         })
         .filter(|s| {
-            if format_filter == "whisper" {
-                s.inferred_backend == "whisper.cpp"
-            } else {
-                true
+            if format_filter == "whisper" && s.inferred_backend != "whisper.cpp" {
+                return false;
             }
+            matches_hf_filters(s, &active_filters, format_filter, now)
         })
         .collect();
 
     if format_filter == "whisper"
+        && active_filters
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .map(|a| a.eq_ignore_ascii_case("ggerganov"))
+            .unwrap_or(true)
         && should_include_official_whisper_repo(query)
         && !summaries
             .iter()
@@ -443,7 +532,8 @@ pub async fn search_huggingface(
             if official_resp.status().is_success() {
                 if let Ok(m) = official_resp.json::<HfApiModel>().await {
                     let tags = m.tags.unwrap_or_default();
-                    let arch = extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref());
+                    let arch = extract_hf_architecture(m.gguf.as_ref(), m.config.as_ref())
+                        .map(str::to_string);
                     let sibling_names: Option<Vec<&str>> = m
                         .siblings
                         .as_ref()
@@ -453,33 +543,40 @@ pub async fn search_huggingface(
                         m.pipeline_tag.as_deref(),
                         m.library_name.as_deref(),
                         &tags,
-                        arch,
+                        arch.as_deref(),
                         sibling_names.as_deref(),
                     );
                     let author = m.author.unwrap_or_else(|| {
                         m.id.split('/').next().unwrap_or("ggerganov").to_string()
                     });
                     let gated = parse_hf_gated(m.gated.as_ref());
-                    summaries.insert(
-                        0,
-                        HfModelSummary {
-                            id: m.id,
-                            author,
-                            downloads: m.downloads.unwrap_or(0),
-                            likes: m.likes.unwrap_or(0),
-                            pipeline_tag: m.pipeline_tag,
-                            tags: tags.into_iter().take(12).collect(),
-                            last_modified: m.last_modified,
-                            inferred_backend,
-                            inferred_task,
-                            gated,
-                        },
-                    );
+                    let official_summary = HfModelSummary {
+                        id: m.id,
+                        author,
+                        downloads: m.downloads.unwrap_or(0),
+                        likes: m.likes.unwrap_or(0),
+                        pipeline_tag: m.pipeline_tag,
+                        tags: tags.into_iter().take(12).collect(),
+                        last_modified: m.last_modified,
+                        inferred_backend,
+                        inferred_task,
+                        gated,
+                        architecture: arch,
+                        is_moe: None,
+                        total_params: None,
+                        context_length: None,
+                        supports_thinking: false,
+                        supports_tools: false,
+                    };
+                    if matches_hf_filters(&official_summary, &active_filters, format_filter, now) {
+                        summaries.insert(0, official_summary);
+                    }
                 }
             }
         }
     }
 
+    summaries.truncate(limit.min(100) as usize);
     Ok(summaries)
 }
 
@@ -1192,6 +1289,224 @@ pub(crate) fn infer_gguf_backend_and_task(lower: &str) -> (&'static str, &'stati
     } else {
         ("llama.cpp", "chat")
     }
+}
+
+fn format_hf_param_b(value_b: f64) -> Option<String> {
+    if !value_b.is_finite() || value_b <= 0.0 {
+        return None;
+    }
+    let rounded = (value_b * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 1e-6 {
+        Some(format!("{}B", rounded.round() as u64))
+    } else {
+        Some(format!("{:.1}B", rounded))
+    }
+}
+
+fn build_hf_num_parameters(min_b: Option<f64>, max_b: Option<f64>) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(min_str) = min_b.and_then(format_hf_param_b) {
+        parts.push(format!("min:{}", min_str));
+    }
+    if let Some(max_str) = max_b.and_then(format_hf_param_b) {
+        parts.push(format!("max:{}", max_str));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
+fn build_hf_search_url(
+    query: &str,
+    format_filter: &str,
+    effective_sort: &str,
+    fetch_limit: u32,
+    task_filter: Option<&str>,
+    filters: &HfSearchFilters,
+    expand_gguf: bool,
+) -> String {
+    let mut url = format!(
+        "https://huggingface.co/api/models?limit={}&sort={}&direction=-1&expand[]=author&expand[]=downloads&expand[]=likes&expand[]=pipeline_tag&expand[]=library_name&expand[]=tags&expand[]=lastModified&expand[]=gated",
+        fetch_limit.min(100),
+        effective_sort
+    );
+    if expand_gguf {
+        url.push_str("&expand[]=gguf");
+    }
+    if let Some(search_term) = build_hf_search_query(query, format_filter) {
+        url.push_str(&format!("&search={}", urlencoding(&search_term)));
+    }
+    match format_filter {
+        "gguf" => url.push_str("&filter=gguf"),
+        "onnx" => url.push_str("&filter=onnx"),
+        "audiocpp" => url.push_str("&author=audio-cpp"),
+        _ => {}
+    }
+    if format_filter != "audiocpp" {
+        if let Some(author) = filters
+            .author
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            url.push_str(&format!("&author={}", urlencoding(author)));
+        }
+    }
+    if matches!(format_filter, "gguf" | "all") {
+        if let Some(num_params) =
+            build_hf_num_parameters(filters.min_params_b, filters.max_params_b)
+        {
+            url.push_str(&format!("&num_parameters={}", urlencoding(&num_params)));
+        }
+    }
+    if let Some(pipeline_tag) = hf_pipeline_tag_for_task(task_filter, format_filter) {
+        url.push_str(&format!("&pipeline_tag={}", pipeline_tag));
+    }
+    url
+}
+
+fn classify_hf_moe(repo_id: &str, architecture: Option<&str>, tags: &[String]) -> Option<bool> {
+    if let Some(arch) = architecture {
+        let a = arch.trim().to_ascii_lowercase();
+        if !a.is_empty() {
+            let is_known_moe_arch = a.contains("moe")
+                || a.ends_with("exp")
+                || matches!(
+                    a.as_str(),
+                    "deepseek2"
+                        | "deepseek_v2"
+                        | "deepseek_v3"
+                        | "mixtral"
+                        | "dbrx"
+                        | "arctic"
+                        | "grok"
+                        | "gptoss"
+                        | "gpt_oss"
+                        | "dots1"
+                        | "llama4"
+                        | "minimax_m2"
+                );
+            if is_known_moe_arch {
+                return Some(true);
+            }
+        }
+    }
+
+    if tags.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == "moe" || tl == "mixture-of-experts"
+    }) {
+        return Some(true);
+    }
+
+    static MOE_NAME_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = MOE_NAME_RE.get_or_init(|| {
+        Regex::new(r"(?i)(?:^|[-_./])(?:a\d+(?:\.\d+)?b|\d+x\d+(?:\.\d+)?[bm]|moe)(?:$|[-_./])")
+            .expect("valid MoE regex")
+    });
+    if re.is_match(repo_id) {
+        return Some(true);
+    }
+
+    if architecture.map(|a| !a.trim().is_empty()).unwrap_or(false) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn detect_hf_thinking(repo_id: &str, tags: &[String], gguf: Option<&serde_json::Value>) -> bool {
+    if let Some(tpl) = gguf
+        .and_then(|v| v.get("chat_template"))
+        .and_then(|v| v.as_str())
+    {
+        let lower = tpl.to_ascii_lowercase();
+        if lower.contains("<think>")
+            || lower.contains("enable_thinking")
+            || lower.contains("reasoning_content")
+            || lower.contains("render_reasoning")
+            || lower.contains("<|thought|>")
+        {
+            return true;
+        }
+    }
+    if tags.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == "thinking" || tl == "reasoning" || tl == "deepseek-r1"
+    }) {
+        return true;
+    }
+    let id_lower = repo_id.to_ascii_lowercase();
+    id_lower.contains("-r1")
+        || id_lower.contains("qwq")
+        || id_lower.contains("thinking")
+        || id_lower.contains("reasoning")
+}
+
+fn detect_hf_tools(tags: &[String], gguf: Option<&serde_json::Value>) -> bool {
+    if let Some(tpl) = gguf
+        .and_then(|v| v.get("chat_template"))
+        .and_then(|v| v.as_str())
+    {
+        let lower = tpl.to_ascii_lowercase();
+        if lower.contains("tool_call")
+            || lower.contains("tool_calls")
+            || lower.contains("render_tools")
+            || (lower.contains("tools") && lower.contains("function"))
+        {
+            return true;
+        }
+    }
+    tags.iter().any(|t| {
+        let tl = t.to_ascii_lowercase();
+        tl == "tool-use" || tl == "function-calling" || tl == "tools"
+    })
+}
+
+fn matches_hf_filters(
+    summary: &HfModelSummary,
+    filters: &HfSearchFilters,
+    format_filter: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if filters.hide_gated && summary.gated {
+        return false;
+    }
+    if let Some(days) = filters.updated_within_days {
+        if days > 0 {
+            let Some(modified_str) = summary.last_modified.as_deref() else {
+                return false;
+            };
+            let Ok(modified) = chrono::DateTime::parse_from_rfc3339(modified_str) else {
+                return false;
+            };
+            let age = now.signed_duration_since(modified.with_timezone(&chrono::Utc));
+            if age > chrono::Duration::days(days as i64) {
+                return false;
+            }
+        }
+    }
+    if matches!(format_filter, "gguf" | "all") {
+        match filters.architecture_mode.as_deref() {
+            Some("moe") if summary.is_moe != Some(true) => return false,
+            Some("dense") if summary.is_moe != Some(false) => return false,
+            _ => {}
+        }
+        if let Some(min_ctx) = filters.min_context {
+            if summary.context_length.map(|c| c < min_ctx).unwrap_or(true) {
+                return false;
+            }
+        }
+        if filters.require_thinking && !summary.supports_thinking {
+            return false;
+        }
+        if filters.require_tools && !summary.supports_tools {
+            return false;
+        }
+    }
+    true
 }
 
 fn hf_pipeline_tag_for_task(
@@ -2096,5 +2411,97 @@ mod tests {
         ));
         assert!(!is_audiocpp_safetensors_bundle_file("README.md"));
         assert!(!is_audiocpp_safetensors_bundle_file(".gitattributes"));
+    }
+
+    #[test]
+    fn classifies_hf_moe_and_dense_models() {
+        assert_eq!(
+            classify_hf_moe("unsloth/Qwen4-35B-A3B-GGUF", Some("qwen4exp"), &[]),
+            Some(true)
+        );
+        assert_eq!(
+            classify_hf_moe("bartowski/Mixtral-8x7B-Instruct-v0.1-GGUF", None, &[]),
+            Some(true)
+        );
+        assert_eq!(
+            classify_hf_moe("unsloth/DeepSeek-V3-GGUF", Some("deepseek2"), &[]),
+            Some(true)
+        );
+        assert_eq!(
+            classify_hf_moe("unsloth/Qwen3.8-27B-GGUF", Some("qwen35"), &[]),
+            Some(false)
+        );
+        assert_eq!(classify_hf_moe("some/unknown-repo", None, &[]), None);
+    }
+
+    #[test]
+    fn builds_hf_search_url_with_server_side_filters() {
+        let filters = HfSearchFilters {
+            min_params_b: Some(4.0),
+            max_params_b: Some(35.5),
+            author: Some("unsloth".to_string()),
+            ..Default::default()
+        };
+        let url = build_hf_search_url(
+            "qwen",
+            "gguf",
+            "downloads",
+            48,
+            Some("chat"),
+            &filters,
+            true,
+        );
+        assert!(url.contains("expand[]=gguf"));
+        assert!(url.contains("author=unsloth"));
+        assert!(url.contains("num_parameters=min%3A4B%2Cmax%3A35.5B"));
+        assert!(url.contains("pipeline_tag=text-generation"));
+    }
+
+    #[test]
+    fn detects_hf_thinking_and_tools_and_applies_post_filters() {
+        let gguf = serde_json::json!({
+            "chat_template": "{% if enable_thinking %}<think>{% endif %}{% for tc in message.tool_calls %}<tool_call>{% endfor %}"
+        });
+        assert!(detect_hf_thinking("unsloth/Test-GGUF", &[], Some(&gguf)));
+        assert!(detect_hf_tools(&[], Some(&gguf)));
+
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-28T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let summary = HfModelSummary {
+            id: "unsloth/Qwen4-35B-A3B-GGUF".to_string(),
+            author: "unsloth".to_string(),
+            downloads: 1000,
+            likes: 100,
+            pipeline_tag: Some("text-generation".to_string()),
+            tags: vec![],
+            last_modified: Some("2026-12-20T00:00:00Z".to_string()),
+            inferred_backend: "llama.cpp".to_string(),
+            inferred_task: "chat".to_string(),
+            gated: false,
+            architecture: Some("qwen4exp".to_string()),
+            is_moe: Some(true),
+            total_params: Some(35_000_000_000),
+            context_length: Some(262_144),
+            supports_thinking: true,
+            supports_tools: true,
+        };
+
+        let moe_filters = HfSearchFilters {
+            architecture_mode: Some("moe".to_string()),
+            min_context: Some(131_072),
+            hide_gated: true,
+            updated_within_days: Some(30),
+            require_thinking: true,
+            require_tools: true,
+            ..Default::default()
+        };
+        assert!(matches_hf_filters(&summary, &moe_filters, "gguf", now));
+
+        let dense_filters = HfSearchFilters {
+            architecture_mode: Some("dense".to_string()),
+            ..Default::default()
+        };
+        assert!(!matches_hf_filters(&summary, &dense_filters, "gguf", now));
     }
 }

@@ -1115,6 +1115,7 @@ async fn dispatch_tool(ctx: &McpContext, name: &str, args: &Value) -> Result<Val
                 sort,
                 limit,
                 task_filter,
+                None,
             )
             .await?;
             serde_json::to_value(list).map_err(|e| e.to_string())

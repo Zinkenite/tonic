@@ -20,6 +20,15 @@ import { estimateModelMemory, LLM_FLAG_BACKENDS } from "../lib/advisor/memory";
 import { assessModelForHardware } from "../lib/modelAdvisor";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { Select } from "./Select";
+import {
+  countActiveDiscoverFilters,
+  DEFAULT_DISCOVER_FILTERS,
+  DiscoverFilterPopover,
+  formatContextShort,
+  getActiveFilterChips,
+  toHfSearchFilters,
+  type DiscoverFilterState,
+} from "./models/DiscoverFilterPopover";
 import { DiscoverModelDetail } from "./models/DiscoverModelDetail";
 import {
   buildAudioCppOptionsFromForm,
@@ -79,7 +88,7 @@ type ViewMode = "library" | "discover";
 type TaskFilter = "all" | "chat" | "vision" | "tts" | "stt" | "audio" | "image" | "embed";
 type HfFormatFilter = "gguf" | "audiocpp" | "whisper" | "onnx" | "all";
 type LocalSort = "runtime" | "name" | "size-desc" | "size-asc";
-type HfSort = "downloads" | "likes" | "lastModified";
+type HfSort = "downloads" | "likes" | "lastModified" | "trendingScore";
 
 const EMPTY_FORM: LocalModelFormState = {
   formBackend: "llama.cpp",
@@ -147,6 +156,9 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
   const [localSort, setLocalSort] = useState<LocalSort>("runtime");
   const [hfSort, setHfSort] = useState<HfSort>("downloads");
   const [hfLimit, setHfLimit] = useState<number>(24);
+  const [discoverFilters, setDiscoverFilters] = useState<DiscoverFilterState>(
+    DEFAULT_DISCOVER_FILTERS,
+  );
 
   const [browserOptions, setBrowserOptions] = useState<Options>({
     preference: "Balanced",
@@ -270,10 +282,15 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     }
   }, [detailTab, selectedLocal, localModels, concurrencyMode]);
 
+  const hfApiFilters = useMemo(
+    () => toHfSearchFilters(discoverFilters, hfFormat),
+    [discoverFilters, hfFormat],
+  );
+
   // Reset pagination when Discover search parameters change
   useEffect(() => {
     setHfLimit(24);
-  }, [hfQuery, hfFormat, hfSort, hfTaskFilter]);
+  }, [hfQuery, hfFormat, hfSort, hfTaskFilter, hfApiFilters]);
 
   // Live Hugging Face search (runs only in Discover mode)
   useEffect(() => {
@@ -289,6 +306,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
           hfSort,
           hfLimit,
           hfTaskFilter,
+          hfApiFilters,
         );
         if (!cancelled) setHfResults(res);
       } catch (err) {
@@ -301,7 +319,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [mode, hfQuery, hfFormat, hfSort, hfLimit, hfTaskFilter, hfSearchRetryTick]);
+  }, [
+    mode,
+    hfQuery,
+    hfFormat,
+    hfSort,
+    hfLimit,
+    hfTaskFilter,
+    hfApiFilters,
+    hfSearchRetryTick,
+  ]);
 
   // Fetch selected HF repo detail (with cache + explicit error state + retry)
   const hfDetailCacheRef = useRef(hfDetailCache);
@@ -489,6 +516,25 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     return map;
   }, [localModels]);
 
+  const localRepoMatches = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of localModels) {
+      set.add(m.filePath.replace(/\\/g, "/").toLowerCase());
+    }
+    return set;
+  }, [localModels]);
+
+  const isRepoPartiallyLocal = useCallback(
+    (repoId: string) => {
+      const safe = repoId.replace("/", "__").toLowerCase();
+      for (const p of localRepoMatches) {
+        if (p.includes(`/${safe}/`)) return true;
+      }
+      return false;
+    },
+    [localRepoMatches],
+  );
+
   const filteredHf = useMemo(() => {
     return hfResults.filter((m) => {
       if (
@@ -503,9 +549,12 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       ) {
         return false;
       }
+      if (discoverFilters.hideInstalled && isRepoPartiallyLocal(m.id)) {
+        return false;
+      }
       return true;
     });
-  }, [hfResults, hfTaskFilter]);
+  }, [hfResults, hfTaskFilter, discoverFilters.hideInstalled, isRepoPartiallyLocal]);
 
   const backendCounts = useMemo(() => {
     const counts: Record<string, number> = {};
@@ -557,22 +606,6 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     }
     return list;
   }, [backends]);
-
-  const localRepoMatches = useMemo(() => {
-    const set = new Set<string>();
-    for (const m of localModels) {
-      set.add(m.filePath.replace(/\\/g, "/").toLowerCase());
-    }
-    return set;
-  }, [localModels]);
-
-  const isRepoPartiallyLocal = (repoId: string) => {
-    const safe = repoId.replace("/", "__").toLowerCase();
-    for (const p of localRepoMatches) {
-      if (p.includes(`/${safe}/`)) return true;
-    }
-    return false;
-  };
 
   // Precompute lightweight local row fit dot for visual scanning
   const localFitById = useMemo(() => {
@@ -728,8 +761,21 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     backendFilter !== "all" ||
     localQuery.trim() !== "";
 
+  const activeDiscoverFilterCount = useMemo(
+    () => countActiveDiscoverFilters(discoverFilters, hfFormat),
+    [discoverFilters, hfFormat],
+  );
+
+  const activeDiscoverFilterChips = useMemo(
+    () => getActiveFilterChips(discoverFilters, hfFormat),
+    [discoverFilters, hfFormat],
+  );
+
   const hasActiveDiscoverFilters =
-    hfFormat !== "gguf" || hfTaskFilter !== "all" || hfQuery.trim() !== "";
+    hfFormat !== "gguf" ||
+    hfTaskFilter !== "all" ||
+    hfQuery.trim() !== "" ||
+    activeDiscoverFilterCount > 0;
 
   const clearLocalFilters = () => {
     setTaskFilter("all");
@@ -741,6 +787,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     setHfFormat("gguf");
     setHfTaskFilter("all");
     setHfQuery("");
+    setDiscoverFilters(DEFAULT_DISCOVER_FILTERS);
   };
 
   // Keyboard navigation (ArrowUp / ArrowDown) in the active list
@@ -1091,7 +1138,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                 })}
               </div>
 
-              {/* Task + Sort Row */}
+              {/* Task + Sort + Advanced Filters Row */}
               <div className="flex items-center gap-1.5">
                 <Select
                   size="sm"
@@ -1114,16 +1161,50 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                   size="sm"
                   align="right"
                   aria-label="Sort Hub results"
-                  className="w-[144px] shrink-0"
+                  className="w-[136px] shrink-0"
                   value={hfSort}
                   onChange={(val) => setHfSort(val as HfSort)}
                   options={[
                     { value: "downloads", label: "Most Downloaded" },
+                    { value: "trendingScore", label: "Trending" },
                     { value: "likes", label: "Most Liked" },
                     { value: "lastModified", label: "Recently Updated" },
                   ]}
                 />
+                <DiscoverFilterPopover
+                  format={hfFormat}
+                  value={discoverFilters}
+                  onChange={setDiscoverFilters}
+                  system={system}
+                />
               </div>
+
+              {/* Active Advanced Filter Chips */}
+              {activeDiscoverFilterChips.length > 0 && (
+                <div className="flex items-center flex-wrap gap-1 pt-0.5">
+                  {activeDiscoverFilterChips.map((chip) => (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      onClick={() => setDiscoverFilters((prev) => chip.clear(prev))}
+                      title={`Remove ${chip.label} filter`}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#261e12] text-[#f5b038] border border-[#f5a623]/25 text-[10px] font-medium hover:bg-[#312615] transition-colors cursor-pointer"
+                    >
+                      <span>{chip.label}</span>
+                      <X className="w-2.5 h-2.5 opacity-80" />
+                    </button>
+                  ))}
+                  {activeDiscoverFilterChips.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => setDiscoverFilters(DEFAULT_DISCOVER_FILTERS)}
+                      className="text-[10px] text-[#7c879c] hover:text-[#e6ecf5] px-1 cursor-pointer"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1244,7 +1325,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2.5 mt-1 text-[11px] text-[#737e94]">
+                        <div className="flex items-center flex-wrap gap-x-2.5 gap-y-0.5 mt-1 text-[11px] text-[#737e94]">
                           <span className="inline-flex items-center gap-1 font-mono text-[10px]">
                             <Download className="w-3 h-3" />
                             {formatCount(m.downloads)}
@@ -1253,6 +1334,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                             <Heart className="w-3 h-3" />
                             {formatCount(m.likes)}
                           </span>
+                          {m.isMoe && (
+                            <span className="font-mono text-[10px] text-cyan-300/90">
+                              MoE
+                            </span>
+                          )}
+                          {m.contextLength && m.contextLength >= 32_768 && (
+                            <span className="font-mono text-[10px] text-[#8b95aa]">
+                              {formatContextShort(m.contextLength)} ctx
+                            </span>
+                          )}
                         </div>
                       </div>
                       <span className="text-[10px] text-[#6e798f] shrink-0 font-mono">

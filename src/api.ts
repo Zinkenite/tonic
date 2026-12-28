@@ -18,6 +18,7 @@ import type {
   DownloadProgressEvent,
   HfModelDetail,
   HfModelSummary,
+  HfSearchFilters,
   LocalModel,
   LogLine,
   McpServerStatus,
@@ -25,6 +26,9 @@ import type {
   ModelOverride,
   ModelTestResult,
   RouterStatus,
+  RustingStrataCalibrateRequest,
+  RustingStrataCalibrationInfo,
+  RustingStrataCalibrationProgressEvent,
   SystemSnapshot,
 } from "./types";
 
@@ -41,7 +45,18 @@ export const api = {
     backend?: string;
     variant: string;
     ctx: number;
-    cache: "f16" | "q8_0" | "q4_0" | "q2";
+    cache:
+      | "f16"
+      | "q8_0"
+      | "q5"
+      | "q4_0"
+      | "q2"
+      | "turbo4"
+      | "turbo4-3"
+      | "turbo3"
+      | "turbo4-2"
+      | "turbo3-2"
+      | "turbo2";
     benchmark: boolean;
     threads?: number;
     flash?: boolean;
@@ -60,6 +75,25 @@ export const api = {
     arena?: boolean;
   }) => invoke<string>("advisor_trial", { trial }),
   advisorCancelTrial: () => invoke<void>("advisor_cancel_trial"),
+  rustingstrataGetCalibration: (modelId: string, gpuBackend?: string | null) =>
+    invoke<RustingStrataCalibrationInfo>("rustingstrata_get_calibration", {
+      modelId,
+      gpuBackend: gpuBackend || null,
+    }),
+  rustingstrataCalibrate: (request: RustingStrataCalibrateRequest) =>
+    invoke<RustingStrataCalibrationInfo>("rustingstrata_calibrate", { request }),
+  rustingstrataDeleteCalibration: (modelId: string, gpuBackend?: string | null) =>
+    invoke<RustingStrataCalibrationInfo>("rustingstrata_delete_calibration", {
+      modelId,
+      gpuBackend: gpuBackend || null,
+    }),
+  onRustingStrataCalibrateProgress: (
+    handler: (ev: RustingStrataCalibrationProgressEvent) => void,
+  ): Promise<UnlistenFn> =>
+    listen<RustingStrataCalibrationProgressEvent>(
+      "rustingstrata-calibrate-progress",
+      (event) => handler(event.payload),
+    ),
   probeBackend: (backendId: string, variantId: string) => invoke<string>("probe_backend", { backendId, variantId }),
   installBackendVariant: (backendId: string, variantId: string) =>
     invoke("install_backend_variant", { backendId, variantId }),
@@ -84,7 +118,8 @@ export const api = {
     formatFilter: string,
     sort: string,
     limit = 24,
-    taskFilter?: string
+    taskFilter?: string,
+    filters?: HfSearchFilters | null
   ) =>
     invoke<HfModelSummary[]>("search_huggingface", {
       query,
@@ -92,6 +127,7 @@ export const api = {
       sort,
       limit,
       taskFilter: taskFilter && taskFilter !== "all" ? taskFilter : null,
+      filters: filters ?? null,
     }),
   getHfModelDetail: (repoId: string) =>
     invoke<HfModelDetail>("get_hf_model_detail", { repoId }),

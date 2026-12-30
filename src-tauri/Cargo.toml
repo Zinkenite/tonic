@@ -1,6 +1,6 @@
 [package]
 name = "tonic"
-version = "0.2.0"
+version = "0.3.0"
 description = "Tonic — Local AI model and inference server manager powered by llama-swap"
 authors = ["Tonic"]
 license = "GPL-3.0"

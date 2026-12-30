@@ -586,7 +586,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "backendId": { "type": "string", "description": "Backend ID (e.g. llama.cpp, ik_llama.cpp, rustingstrata, llama-swap, whisper.cpp, sherpa-onnx)." },
+                    "backendId": { "type": "string", "description": "Backend ID (e.g. llama.cpp, rustingstrata, basalt-ampere, llama-swap, whisper.cpp, sherpa-onnx)." },
                     "variantId": { "type": "string", "description": "Installed variant ID." }
                 },
                 "required": ["backendId", "variantId"],

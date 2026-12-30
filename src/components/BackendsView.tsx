@@ -40,6 +40,7 @@ interface BackendsViewProps {
   preferredVariants: Record<string,string>;
   onDefault: (backend: string, variant: string) => void;
   onProbe: (backend: string, variant: string) => void;
+  onSetupBasaltRuntime?: () => Promise<void>;
   backends: BackendsPayload | null;
   loading: boolean;
   system: SystemSnapshot | null;
@@ -115,7 +116,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
   downloads,
   showTechnicalDetails,
   onToggleTechnicalDetails,
-  onRefresh, preferredVariants, onDefault, onProbe,
+  onRefresh, preferredVariants, onDefault, onProbe, onSetupBasaltRuntime,
   onInstallVariant,
   onUninstallVariant,
   onCancelDownload,
@@ -146,6 +147,7 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
   const [removeCustomTarget, setRemoveCustomTarget] =
     useState<CustomBackend | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [basaltSetupBusy, setBasaltSetupBusy] = useState(false);
 
   const primaryGpu = system?.gpus[0] ?? null;
   const primaryGpuVendor = primaryGpu?.vendor ?? null;
@@ -799,6 +801,31 @@ export const BackendsView: React.FC<BackendsViewProps> = ({
                   <Terminal className="w-3 h-3 text-[#8b95aa]" />
                   <span>Check executable</span>
                 </button>
+                {card.id === "basalt-ampere" &&
+                  onSetupBasaltRuntime &&
+                  active.runtimeStatus?.level !== "ready" && (
+                    <button
+                      type="button"
+                      disabled={basaltSetupBusy}
+                      onClick={async () => {
+                        setBasaltSetupBusy(true);
+                        try {
+                          await onSetupBasaltRuntime();
+                        } finally {
+                          setBasaltSetupBusy(false);
+                        }
+                      }}
+                      title="Install missing CUDA 13 cuBLAS DLLs and run uv sync for the Basalt server .venv"
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#f5a623] hover:bg-[#f7b643] disabled:opacity-60 text-[#0b0e14] text-[11px] font-semibold transition-colors cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`w-3 h-3 ${basaltSetupBusy ? "animate-spin" : ""}`}
+                      />
+                      <span>
+                        {basaltSetupBusy ? "Setting up…" : "Setup Runtime"}
+                      </span>
+                    </button>
+                  )}
               </div>
               {card.variants.length > 1 && card.autoVariant && (
                 <div className="text-[11px] text-[#6d788e]">

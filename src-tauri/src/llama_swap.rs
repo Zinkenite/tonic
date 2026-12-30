@@ -291,7 +291,7 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
         };
 
         let (cmd, proxy, check_endpoint, env) = match m.backend_id.as_str() {
-            "llama.cpp" | "ik_llama.cpp" => {
+            "llama.cpp" => {
                 let caps =
                     crate::backends::probe_binary_cli_caps(state, &bin_path).unwrap_or_default();
                 (
@@ -322,6 +322,24 @@ fn build_models_and_groups(state: &AppState) -> Result<RoutingConfig, String> {
                 };
                 (
                     build_rustingstrata_server_cmd(&bin_path, &m, fallback_gpu_backend),
+                    None,
+                    Some("/health".to_string()),
+                    env,
+                )
+            }
+            "basalt-ampere" => {
+                let rt = inspect_basalt_runtime(state);
+                let env = build_basalt_env_from_status(&rt);
+                let profile_path =
+                    if m.basalt.as_ref().and_then(|o| o.persist_expert_profile) == Some(true) {
+                        let dir = state.config_dir.join("basalt-profiles");
+                        let _ = fs::create_dir_all(&dir);
+                        Some(dir.join(format!("{}.prof", m.id)))
+                    } else {
+                        None
+                    };
+                (
+                    build_basalt_server_cmd(&bin_path, &m, profile_path.as_deref()),
                     None,
                     Some("/health".to_string()),
                     env,
@@ -581,6 +599,95 @@ fn build_rustingstrata_server_cmd(
             if Path::new(mmproj).is_file() {
                 parts.push(format!("--mmproj \"{}\"", mmproj));
             }
+        }
+    }
+    if !m.extra_args.trim().is_empty() {
+        parts.push(m.extra_args.trim().to_string());
+    }
+    parts.join(" ")
+}
+
+fn build_basalt_server_cmd(
+    bin_path: &str,
+    m: &crate::models::LocalModel,
+    profile_path: Option<&Path>,
+) -> String {
+    let basalt = m.basalt.as_ref();
+    let mut parts = vec![
+        format!("\"{}\"", bin_path),
+        "serve".to_string(),
+        format!("\"{}\"", m.file_path),
+    ];
+    if !extra_args_has_flag(&m.extra_args, &["--host"]) {
+        parts.push("--host 127.0.0.1".to_string());
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--port"]) {
+        parts.push("--port ${PORT}".to_string());
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--alias"]) {
+        parts.push(format!("--alias \"{}\"", m.id));
+    }
+    if !extra_args_has_flag(&m.extra_args, &["--health-loading"]) {
+        parts.push("--health-loading 503".to_string());
+    }
+    if let Some(ctx) = m.ctx_size {
+        if !extra_args_has_flag(&m.extra_args, &["--max-context"]) {
+            parts.push(format!("--max-context {ctx}"));
+        }
+    }
+    if let Some(slots) = m.parallel_slots.filter(|n| *n > 0) {
+        if !extra_args_has_flag(&m.extra_args, &["--max-running"]) {
+            parts.push(format!("--max-running {slots}"));
+        }
+    }
+    if let Some(kv) = basalt.and_then(|o| o.kv.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--kv"]) {
+            parts.push(format!("--kv {kv}"));
+        }
+    }
+    if let Some(cells) = basalt.and_then(|o| o.kv_resident).filter(|&n| n >= 20_480) {
+        if !extra_args_has_flag(&m.extra_args, &["--kv-resident"]) {
+            parts.push(format!("--kv-resident {cells}"));
+        }
+    }
+    if let Some(vision) = basalt.and_then(|o| o.vision.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--vision"]) {
+            parts.push(format!("--vision {vision}"));
+        }
+    }
+    if let Some(drafter) = basalt.and_then(|o| o.drafter.as_deref()) {
+        if drafter == "off" {
+            if !extra_args_has_flag(&m.extra_args, &["--spec"]) {
+                parts.push("--spec 0".to_string());
+            }
+        } else if !extra_args_has_flag(&m.extra_args, &["--drafter"]) {
+            parts.push(format!("--drafter {drafter}"));
+        }
+    }
+    if let Some(ple_io) = basalt.and_then(|o| o.ple_io.as_deref()) {
+        if !extra_args_has_flag(&m.extra_args, &["--ple-io"]) {
+            parts.push(format!("--ple-io {ple_io}"));
+        }
+    }
+    if let Some(vram_mib) = basalt.and_then(|o| o.vram_reserve_mib) {
+        if !extra_args_has_flag(&m.extra_args, &["--vram-reserve-mib"]) {
+            parts.push(format!("--vram-reserve-mib {vram_mib}"));
+        }
+    }
+    if let Some(ram_mib) = basalt.and_then(|o| o.ram_reserve_mib) {
+        if !extra_args_has_flag(&m.extra_args, &["--ram-reserve-mib"]) {
+            parts.push(format!("--ram-reserve-mib {ram_mib}"));
+        }
+    }
+    if let Some(prof) = profile_path {
+        if !extra_args_has_flag(&m.extra_args, &["--expert-profile-save"]) {
+            parts.push(format!(
+                "--expert-profile-save \"{}\"",
+                prof.to_string_lossy()
+            ));
+        }
+        if prof.is_file() && !extra_args_has_flag(&m.extra_args, &["--expert-profile"]) {
+            parts.push(format!("--expert-profile \"{}\"", prof.to_string_lossy()));
         }
     }
     if !m.extra_args.trim().is_empty() {
@@ -2515,6 +2622,358 @@ pub(crate) fn build_rustingstrata_env_from_status(
     Vec::new()
 }
 
+#[derive(Debug, Clone)]
+pub struct BasaltRuntimeStatus {
+    pub has_nvidia_gpu: bool,
+    pub compute_capability: Option<(i32, i32)>,
+    pub driver_cuda_ok: bool,
+    pub cublas_dir: Option<PathBuf>,
+    pub cublas_source: Option<String>,
+    pub needs_env_override: bool,
+    pub venv_ready: bool,
+    pub install_root: Option<PathBuf>,
+    pub uv_available: bool,
+}
+
+impl BasaltRuntimeStatus {
+    fn arch_supported(&self) -> bool {
+        matches!(self.compute_capability, Some((8, 0) | (8, 6) | (8, 9)))
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.has_nvidia_gpu
+            && self.arch_supported()
+            && self.driver_cuda_ok
+            && self.cublas_dir.is_some()
+            && self.venv_ready
+    }
+
+    pub fn to_variant_runtime_status(&self) -> crate::backends::VariantRuntimeStatus {
+        let level = if self.is_ready() { "ready" } else { "warning" };
+        crate::backends::VariantRuntimeStatus {
+            level: level.to_string(),
+            message: self.probe_summary(),
+        }
+    }
+
+    pub fn probe_summary(&self) -> String {
+        if !self.has_nvidia_gpu {
+            return "No NVIDIA GPU detected. Basalt-Ampere requires an NVIDIA Ampere (sm_86/sm_80) or Ada (sm_89) GPU.".to_string();
+        }
+        let arch_label = self
+            .compute_capability
+            .map(|(maj, min)| format!("sm_{maj}{min}"))
+            .unwrap_or_else(|| "unknown".to_string());
+        if !self.arch_supported() {
+            return format!(
+                "Detected NVIDIA GPU ({arch_label}), but Basalt-Ampere requires Ampere (sm_86/sm_80) or Ada (sm_89)."
+            );
+        }
+        if !self.driver_cuda_ok {
+            return format!(
+                "GPU {arch_label} detected, but NVIDIA R580+ driver (CUDA 13+) is required."
+            );
+        }
+        let mut missing = Vec::new();
+        if self.cublas_dir.is_none() {
+            missing.push("CUDA 13 cuBLAS DLLs (cublas64_13.dll, cublasLt64_13.dll)");
+        }
+        if !self.venv_ready {
+            if self.uv_available {
+                missing.push("Python .venv (click Setup Runtime to run uv sync)");
+            } else {
+                missing.push("Python .venv (install uv, then click Setup Runtime)");
+            }
+        }
+        if !missing.is_empty() {
+            return format!(
+                "GPU {arch_label} ready, missing: {}.",
+                missing.join(" and ")
+            );
+        }
+        let cublas_note = self.cublas_source.as_deref().unwrap_or("CUDA 13 cuBLAS");
+        format!("GPU {arch_label} ready ({cublas_note}, Python .venv OK). Auto-tuning active.")
+    }
+}
+
+fn resolve_basalt_install_root(executable_path: &Path, install_dir: &Path) -> PathBuf {
+    if let Some(parent) = executable_path.parent() {
+        let is_bin = parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
+        if is_bin {
+            if let Some(root) = parent.parent() {
+                if root.is_dir() {
+                    return root.to_path_buf();
+                }
+            }
+        }
+    }
+    install_dir.to_path_buf()
+}
+
+fn dir_has_cublas13(dir: &Path) -> bool {
+    dir.join("cublas64_13.dll").is_file() && dir.join("cublasLt64_13.dll").is_file()
+}
+
+fn find_uv_binary() -> Option<PathBuf> {
+    if let Ok(p) = which::which("uv") {
+        return Some(p);
+    }
+    if let Some(home) = dirs::home_dir() {
+        for rel in [".local/bin/uv.exe", ".cargo/bin/uv.exe"] {
+            let candidate = home.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+pub fn inspect_basalt_runtime(state: &AppState) -> BasaltRuntimeStatus {
+    let cuda_ver = crate::nvidia::cuda_version();
+    let compute_capability = crate::nvidia::compute_capability();
+    let has_nvidia_gpu = cuda_ver.is_some() || compute_capability.is_some();
+    let driver_cuda_ok = cuda_ver.is_some_and(|v| v >= 13000);
+
+    let mut bundled_bin_dirs: Vec<PathBuf> = Vec::new();
+    let mut install_root: Option<PathBuf> = None;
+
+    if let Ok(installed) = state.installed_backends.lock() {
+        for rec in installed.values() {
+            if rec.backend_id != "basalt-ampere" {
+                continue;
+            }
+            let exe = Path::new(&rec.executable_path);
+            let dir = Path::new(&rec.install_dir);
+            if let Some(parent) = exe.parent() {
+                if parent.is_dir() && !bundled_bin_dirs.iter().any(|d| paths_equal(d, parent)) {
+                    bundled_bin_dirs.push(parent.to_path_buf());
+                }
+            }
+            if install_root.is_none() {
+                install_root = Some(resolve_basalt_install_root(exe, dir));
+            }
+        }
+    }
+
+    let venv_ready = install_root.as_ref().is_some_and(|root| {
+        root.join(".venv")
+            .join("Scripts")
+            .join("python.exe")
+            .is_file()
+    });
+    let uv_available = find_uv_binary().is_some();
+
+    // 1. Check bundled bin/ directory beside basalt.exe
+    for dir in &bundled_bin_dirs {
+        if dir_has_cublas13(dir) {
+            return BasaltRuntimeStatus {
+                has_nvidia_gpu,
+                compute_capability,
+                driver_cuda_ok,
+                cublas_dir: Some(dir.clone()),
+                cublas_source: Some("bundled cuBLAS 13".to_string()),
+                needs_env_override: false,
+                venv_ready,
+                install_root,
+                uv_available,
+            };
+        }
+    }
+
+    // 2. Check system PATH and CUDA_PATH
+    let mut system_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
+        let bin = PathBuf::from(&cuda_path).join("bin");
+        if bin.is_dir() {
+            system_dirs.push(bin.clone());
+            let x64 = bin.join("x64");
+            if x64.is_dir() {
+                system_dirs.push(x64);
+            }
+        }
+    }
+    for dir in &system_dirs {
+        if dir_has_cublas13(dir) {
+            return BasaltRuntimeStatus {
+                has_nvidia_gpu,
+                compute_capability,
+                driver_cuda_ok,
+                cublas_dir: Some(dir.clone()),
+                cublas_source: Some("system CUDA 13 cuBLAS".to_string()),
+                needs_env_override: false,
+                venv_ready,
+                install_root,
+                uv_available,
+            };
+        }
+    }
+
+    // 3. Check standard Windows CUDA 13 toolkit dirs
+    for dir in collect_standard_windows_cuda_dirs("13") {
+        for cand in [dir.join("x64"), dir] {
+            if dir_has_cublas13(&cand) {
+                return BasaltRuntimeStatus {
+                    has_nvidia_gpu,
+                    compute_capability,
+                    driver_cuda_ok,
+                    cublas_dir: Some(cand),
+                    cublas_source: Some("CUDA 13 Toolkit cuBLAS".to_string()),
+                    needs_env_override: true,
+                    venv_ready,
+                    install_root,
+                    uv_available,
+                };
+            }
+        }
+    }
+
+    // 4. Check Tonic-installed CUDA 13 backends (reuse DLLs without duplicating)
+    for (label, dir) in find_installed_cuda_runtime_dirs_with_labels(state, "13") {
+        if dir_has_cublas13(&dir) {
+            return BasaltRuntimeStatus {
+                has_nvidia_gpu,
+                compute_capability,
+                driver_cuda_ok,
+                cublas_dir: Some(dir),
+                cublas_source: Some(format!("shared cuBLAS 13 ({label})")),
+                needs_env_override: true,
+                venv_ready,
+                install_root,
+                uv_available,
+            };
+        }
+    }
+
+    BasaltRuntimeStatus {
+        has_nvidia_gpu,
+        compute_capability,
+        driver_cuda_ok,
+        cublas_dir: None,
+        cublas_source: None,
+        needs_env_override: false,
+        venv_ready,
+        install_root,
+        uv_available,
+    }
+}
+
+pub(crate) fn build_basalt_env_from_status(status: &BasaltRuntimeStatus) -> Vec<String> {
+    if status.needs_env_override {
+        if let Some(dir) = &status.cublas_dir {
+            let dir_str = dir.to_string_lossy();
+            if let Ok(current_path) = std::env::var("PATH") {
+                if !current_path.is_empty() {
+                    #[cfg(windows)]
+                    let sep = ';';
+                    #[cfg(not(windows))]
+                    let sep = ':';
+                    return vec![format!("PATH={dir_str}{sep}{current_path}")];
+                }
+            }
+            return vec![format!("PATH={dir_str}")];
+        }
+    }
+    Vec::new()
+}
+
+pub fn setup_basalt_runtime(state: &AppState) -> Result<String, String> {
+    let status = inspect_basalt_runtime(state);
+    let root = status
+        .install_root
+        .clone()
+        .ok_or_else(|| "Basalt-Ampere is not installed. Install it first.".to_string())?;
+
+    let mut actions: Vec<String> = Vec::new();
+
+    // 1. Provision cuBLAS 13 DLLs into bin\ if not already available anywhere
+    if status.cublas_dir.is_none() {
+        let script = root.join("tools").join("get-cublas.ps1");
+        if script.is_file() {
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                &script.to_string_lossy(),
+            ])
+            .current_dir(&root)
+            .stdin(Stdio::null());
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| format!("Failed to run tools/get-cublas.ps1: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return Err(format!(
+                    "cuBLAS 13 setup failed ({}): {} {}",
+                    out.status,
+                    stderr.trim(),
+                    stdout.trim()
+                ));
+            }
+            actions.push("installed cuBLAS 13 DLLs".to_string());
+        } else {
+            return Err(
+                "cuBLAS 13 DLLs are missing and tools/get-cublas.ps1 was not found. Install CUDA 13 Toolkit or a CUDA 13 backend in Tonic."
+                    .to_string(),
+            );
+        }
+    }
+
+    // 2. Provision .venv via uv sync if missing
+    if !status.venv_ready {
+        let uv = find_uv_binary().ok_or_else(|| {
+            "uv was not found on PATH. Install uv (e.g. `winget install astral-sh.uv`) and click Setup Runtime again."
+                .to_string()
+        })?;
+        let mut cmd = std::process::Command::new(&uv);
+        cmd.arg("sync").current_dir(&root).stdin(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run uv sync: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "uv sync failed ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        actions.push("created Python .venv via uv sync".to_string());
+    }
+
+    let updated = inspect_basalt_runtime(state);
+    if actions.is_empty() {
+        Ok(format!(
+            "Basalt-Ampere runtime already ready. {}",
+            updated.probe_summary()
+        ))
+    } else {
+        Ok(format!(
+            "Basalt-Ampere setup complete ({}). {}",
+            actions.join(", "),
+            updated.probe_summary()
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2850,6 +3309,7 @@ mod tests {
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
             rustingstrata: None,
+            basalt: None,
             audiocpp: None,
             detected_audio_family: None,
             detected_audio_task: None,
@@ -2937,6 +3397,7 @@ mod tests {
             kv_cache_preset: Some("q8_0".into()),
             mmproj_path: None,
             rustingstrata: None,
+            basalt: None,
             audiocpp: None,
             detected_audio_family: None,
             detected_audio_task: None,
@@ -3048,6 +3509,7 @@ mod tests {
             kv_cache_preset: None,
             mmproj_path: None,
             rustingstrata: None,
+            basalt: None,
             audiocpp: Some(crate::state::AudioCppOptions {
                 family: None,
                 audio_task: None,
@@ -3278,5 +3740,103 @@ mod tests {
             .contains("Vulkan"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn builds_basalt_server_cmd_preserving_auto_tuning_and_overrides() {
+        let base_model = crate::models::LocalModel {
+            id: "Qwen4-35B-A3B-NVFP4".into(),
+            name: "Qwen4-35B-A3B-NVFP4".into(),
+            file_path: "C:\\My Models\\Basalt Packs\\Qwen4-35B-A3B-NVFP4.basalt".into(),
+            size_bytes: 24_000_000_000,
+            backend_id: "basalt-ampere".into(),
+            task: "chat".into(),
+            quantization: None,
+            format: "Basalt".into(),
+            source_dir: "C:\\My Models".into(),
+            favorite: false,
+            variant_id: None,
+            parallel_slots: None,
+            ctx_size: None,
+            gpu_layers: None,
+            gpu_fit_mode: "auto".into(),
+            kv_cache_preset: None,
+            mmproj_path: None,
+            rustingstrata: None,
+            basalt: None,
+            audiocpp: None,
+            detected_audio_family: None,
+            detected_audio_task: None,
+            detected_audio_variant: None,
+            detected_mmproj_path: None,
+            detected_mmproj_size_bytes: 0,
+            available_mmproj_files: Vec::new(),
+            gguf_meta: None,
+            extra_args: String::new(),
+            ttl_secs: None,
+            custom_cmd: None,
+            concurrency: "auto".into(),
+            preload_on_start: false,
+            has_installed_backend: true,
+            routable: true,
+            backend_note: None,
+        };
+
+        let bin = "C:\\Program Files\\Tonic\\backends\\basalt-ampere\\cuda-13\\bin\\basalt.exe";
+        let auto_cmd = build_basalt_server_cmd(bin, &base_model, None);
+        assert!(auto_cmd.starts_with(&format!("\"{}\" serve \"{}\"", bin, base_model.file_path)));
+        assert!(auto_cmd.contains("--host 127.0.0.1"));
+        assert!(auto_cmd.contains("--port ${PORT}"));
+        assert!(auto_cmd.contains("--alias \"Qwen4-35B-A3B-NVFP4\""));
+        assert!(auto_cmd.contains("--health-loading 503"));
+        // Zero-override guarantee: none of Basalt's auto-tuned flags are emitted by default
+        assert!(!auto_cmd.contains("--max-context"));
+        assert!(!auto_cmd.contains("--kv"));
+        assert!(!auto_cmd.contains("--max-running"));
+        assert!(!auto_cmd.contains("--drafter"));
+        assert!(!auto_cmd.contains("--pool-workers"));
+        assert!(!auto_cmd.contains("-ngl"));
+        assert!(!auto_cmd.contains("--fit"));
+
+        // Explicit structured options
+        let mut tuned = base_model.clone();
+        tuned.ctx_size = Some(32768);
+        tuned.parallel_slots = Some(2);
+        tuned.basalt = Some(crate::state::BasaltOptions {
+            kv: Some("k8v4".into()),
+            kv_resident: Some(32768),
+            vision: Some("dynamic".into()),
+            drafter: Some("dflash2".into()),
+            ple_io: Some("ram".into()),
+            vram_reserve_mib: Some(512),
+            ram_reserve_mib: Some(4096),
+            persist_expert_profile: Some(true),
+        });
+        let prof =
+            PathBuf::from("C:\\Users\\demo\\AppData\\Roaming\\Tonic\\basalt-profiles\\qwen4.prof");
+        let tuned_cmd = build_basalt_server_cmd(bin, &tuned, Some(&prof));
+        assert!(tuned_cmd.contains("--max-context 32768"));
+        assert!(tuned_cmd.contains("--max-running 2"));
+        assert!(tuned_cmd.contains("--kv k8v4"));
+        assert!(tuned_cmd.contains("--kv-resident 32768"));
+        assert!(tuned_cmd.contains("--vision dynamic"));
+        assert!(tuned_cmd.contains("--drafter dflash2"));
+        assert!(tuned_cmd.contains("--ple-io ram"));
+        assert!(tuned_cmd.contains("--vram-reserve-mib 512"));
+        assert!(tuned_cmd.contains("--ram-reserve-mib 4096"));
+        assert!(tuned_cmd.contains(&format!(
+            "--expert-profile-save \"{}\"",
+            prof.to_string_lossy()
+        )));
+
+        // extra_args always takes precedence over structured fields
+        let mut custom = tuned.clone();
+        custom.extra_args = "--kv int8 --max-context 65536 --health-loading 200".into();
+        let custom_cmd = build_basalt_server_cmd(bin, &custom, None);
+        assert!(custom_cmd.contains("--kv int8"));
+        assert!(!custom_cmd.contains("--kv k8v4"));
+        assert!(custom_cmd.contains("--max-context 65536"));
+        assert!(!custom_cmd.contains("--max-context 32768"));
+        assert!(!custom_cmd.contains("--health-loading 503"));
     }
 }

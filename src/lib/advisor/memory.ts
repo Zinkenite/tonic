@@ -1,11 +1,7 @@
 import { estimateHardwareProfile } from "../hardware.ts";
 import type { LocalModel, SystemSnapshot, KvCachePreset } from "../../types.ts";
 export const MiB = 1024 ** 2;
-export const LLM_FLAG_BACKENDS = new Set([
-  "llama.cpp",
-  "ik_llama.cpp",
-  "rustingstrata",
-]);
+export const LLM_FLAG_BACKENDS = new Set(["llama.cpp", "rustingstrata"]);
 
 const RUSTINGSTRATA_SUPPORTED_ARCHS = new Set([
   "qwen3",

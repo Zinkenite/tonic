@@ -234,6 +234,97 @@ impl AudioCppOptions {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BasaltOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_resident: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ple_io: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_reserve_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_reserve_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persist_expert_profile: Option<bool>,
+}
+
+impl BasaltOptions {
+    pub fn normalized(&self) -> Option<Self> {
+        let kv = self
+            .kv
+            .as_deref()
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "int8" => Some("int8".to_string()),
+                "k8v4" => Some("k8v4".to_string()),
+                "nvfp4" => Some("nvfp4".to_string()),
+                "fp8" => Some("fp8".to_string()),
+                "fp16" => Some("fp16".to_string()),
+                "k8v5" => Some("k8v5".to_string()),
+                _ => None,
+            });
+        let kv_resident = self.kv_resident.filter(|&n| n >= 20_480);
+        let vision =
+            self.vision
+                .as_deref()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "dynamic" => Some("dynamic".to_string()),
+                    "cpu" => Some("cpu".to_string()),
+                    _ => None,
+                });
+        let drafter =
+            self.drafter
+                .as_deref()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "dmtp" => Some("dmtp".to_string()),
+                    "dflash2" => Some("dflash2".to_string()),
+                    "mtp" => Some("mtp".to_string()),
+                    "off" => Some("off".to_string()),
+                    _ => None,
+                });
+        let ple_io =
+            self.ple_io
+                .as_deref()
+                .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                    "direct" => Some("direct".to_string()),
+                    "ram" => Some("ram".to_string()),
+                    _ => None,
+                });
+        let vram_reserve_mib = self.vram_reserve_mib;
+        let ram_reserve_mib = self.ram_reserve_mib;
+        let persist_expert_profile = self.persist_expert_profile.filter(|&v| v);
+
+        if kv.is_none()
+            && kv_resident.is_none()
+            && vision.is_none()
+            && drafter.is_none()
+            && ple_io.is_none()
+            && vram_reserve_mib.is_none()
+            && ram_reserve_mib.is_none()
+            && persist_expert_profile.is_none()
+        {
+            None
+        } else {
+            Some(Self {
+                kv,
+                kv_resident,
+                vision,
+                drafter,
+                ple_io,
+                vram_reserve_mib,
+                ram_reserve_mib,
+                persist_expert_profile,
+            })
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelOverride {
@@ -260,6 +351,8 @@ pub struct ModelOverride {
     pub mmproj_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustingstrata: Option<RustingStrataOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basalt: Option<BasaltOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audiocpp: Option<AudioCppOptions>,
 }

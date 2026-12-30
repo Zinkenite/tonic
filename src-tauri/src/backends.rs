@@ -119,46 +119,6 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
         ],
     },
     BackendSpec {
-        id: "ik_llama.cpp",
-        name: "ik_llama.cpp",
-        category: "llm",
-        subtitle: "Performance-focused llama.cpp fork for IQ quants and fast CPU+GPU MoE offloading",
-        repo: "Thireus/ik_llama.cpp",
-        license: "MIT",
-        primary_binary: "llama-server.exe",
-        routable: true,
-        runtime_note: None,
-        variants: &[
-            VariantSpec {
-                id: "cuda-12",
-                label: "CUDA 12 (AVX2)",
-                runtime_kind: "Native",
-                description: "NVIDIA CUDA 12 build of ik_llama.cpp with cudart runtime DLLs bundled.",
-                asset_pattern: r"^ik_llama-main-.*-bin-win-cuda-12\.\d+-x64-avx2\.zip$",
-                companion_asset_pattern: Some(r"^ik_llama-cudart-main-.*-bin-win-cuda-12\.\d+-x64-avx2\.zip$"),
-                recommended_vendor: Some("NVIDIA"),
-            },
-            VariantSpec {
-                id: "cuda-13",
-                label: "CUDA 13 (AVX2)",
-                runtime_kind: "Native",
-                description: "Latest CUDA 13 build of ik_llama.cpp for newer NVIDIA drivers, with cudart bundled.",
-                asset_pattern: r"^ik_llama-main-.*-bin-win-cuda-13\.\d+-x64-avx2\.zip$",
-                companion_asset_pattern: Some(r"^ik_llama-cudart-main-.*-bin-win-cuda-13\.\d+-x64-avx2\.zip$"),
-                recommended_vendor: Some("NVIDIA"),
-            },
-            VariantSpec {
-                id: "cpu",
-                label: "CPU (AVX2)",
-                runtime_kind: "Native",
-                description: "CPU-only ik_llama.cpp AVX2 build for fast quantized inference without a GPU.",
-                asset_pattern: r"^ik_llama-main-.*-bin-win-cpu-x64-avx2\.zip$",
-                companion_asset_pattern: None,
-                recommended_vendor: None,
-            },
-        ],
-    },
-    BackendSpec {
         id: "rustingstrata",
         name: "RustingStrata",
         category: "llm",
@@ -178,6 +138,28 @@ pub const BACKEND_CATALOG: &[BackendSpec] = &[
             asset_pattern: r"^rustingstrata-windows-x86_64\.exe$",
             companion_asset_pattern: None,
             recommended_vendor: None,
+        }],
+    },
+    BackendSpec {
+        id: "basalt-ampere",
+        name: "Basalt-Ampere",
+        category: "llm",
+        subtitle: "Auto-tuning CUDA inference engine for .basalt MoE & dense packs on NVIDIA Ampere / Ada GPUs",
+        repo: "dunkman/Basalt-Ampere",
+        license: "MIT",
+        primary_binary: "basalt.exe",
+        routable: true,
+        runtime_note: Some(
+            "Targets NVIDIA Ampere (sm_86 / sm_80) and Ada (sm_89) GPUs with CUDA 13 cuBLAS and a uv-managed Python .venv. Auto-tunes VRAM expert cache, RAM tier, hybrid CPU workers, and speculative drafting.",
+        ),
+        variants: &[VariantSpec {
+            id: "cuda-13",
+            label: "CUDA 13 (Ampere / Ada)",
+            runtime_kind: "Native",
+            description: "Windows x64 sm_86/sm_89 build for RTX 30-series & 40-series GPUs. Requires NVIDIA R580+ driver, CUDA 13 cuBLAS DLLs, and .venv (uv sync).",
+            asset_pattern: r"^basalt-v.*-windows-x64\.zip$",
+            companion_asset_pattern: None,
+            recommended_vendor: Some("NVIDIA"),
         }],
     },
     BackendSpec {
@@ -659,11 +641,14 @@ pub async fn list_backends(
             } else if spec.id == "rustingstrata" {
                 let status = crate::llama_swap::inspect_rustingstrata_runtime(state);
                 Some(status.to_variant_runtime_status())
+            } else if spec.id == "basalt-ampere" {
+                let status = crate::llama_swap::inspect_basalt_runtime(state);
+                Some(status.to_variant_runtime_status())
             } else {
                 None
             };
 
-            let cli_caps = if installed && matches!(spec.id, "llama.cpp" | "ik_llama.cpp") {
+            let cli_caps = if installed && spec.id == "llama.cpp" {
                 executable_path
                     .as_deref()
                     .and_then(|p| probe_binary_cli_caps(state, p))
@@ -2038,5 +2023,27 @@ mod ranking_tests {
         assert!(dest_dir.join("nvrtc64_130_0.dll").is_file());
         assert!(dest_dir.join("nvrtc-builtins64_130.dll").is_file());
         assert!(!dest_dir.join("METADATA").exists());
+    }
+
+    #[test]
+    fn basalt_ampere_catalog_matches_windows_x64_zip_only() {
+        let spec = BACKEND_CATALOG
+            .iter()
+            .find(|b| b.id == "basalt-ampere")
+            .expect("basalt-ampere should be in BACKEND_CATALOG");
+        assert!(spec.routable);
+        assert_eq!(spec.primary_binary, "basalt.exe");
+        let variant = spec
+            .variants
+            .iter()
+            .find(|v| v.id == "cuda-13")
+            .expect("cuda-13 variant should exist");
+        let re = asset_regex(variant.asset_pattern).expect("valid regex");
+        assert!(re.is_match("basalt-v0.11.0-ampere.4-windows-x64.zip"));
+        assert!(re.is_match("basalt-v0.12.0-ampere.1-windows-x64.zip"));
+        assert!(!re.is_match("basalt-v0.11.0-ampere.4-linux-x64.tar.gz"));
+        assert!(!re.is_match("basalt-v0.11.0-ampere.4-linux-x64-sm80.tar.gz"));
+        assert!(!re.is_match("basalt-v0.11.0-windows-arm64.zip"));
+        assert!(!re.is_match("basalt-v0.11.0-windows-x64.tar.gz"));
     }
 }

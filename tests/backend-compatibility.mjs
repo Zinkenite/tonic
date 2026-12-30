@@ -7,7 +7,6 @@ import {
 
 const CATALOG_OPTIONS = [
   { id: "llama.cpp", name: "llama.cpp", variants: ["cuda-12.4"] },
-  { id: "ik_llama.cpp", name: "ik_llama.cpp", variants: ["cuda-12"] },
   { id: "rustingstrata", name: "RustingStrata", variants: ["win-x64"] },
   { id: "whisper.cpp", name: "whisper.cpp", variants: ["cpu"] },
   { id: "sherpa-onnx", name: "Sherpa-ONNX", variants: ["cpu"] },
@@ -39,7 +38,7 @@ const CUSTOM_ANY = {
   supportedExtensions: [],
 };
 
-test("standard LLM GGUF with unsupported RustingStrata arch only shows llama.cpp and ik_llama.cpp", () => {
+test("standard LLM GGUF with unsupported RustingStrata arch only shows llama.cpp", () => {
   const model = {
     format: "GGUF",
     filePath: "C:\\models\\Llama-3.1-8B-Q4_K_M.gguf",
@@ -50,7 +49,7 @@ test("standard LLM GGUF with unsupported RustingStrata arch only shows llama.cpp
   const opts = getCompatibleBackendSelectOptions(model, CATALOG_OPTIONS, "llama.cpp");
   assert.deepEqual(
     opts.map((o) => o.value),
-    ["llama.cpp", "ik_llama.cpp"],
+    ["llama.cpp"],
   );
 });
 
@@ -65,7 +64,7 @@ test("LLM GGUF with RustingStrata-supported arch includes RustingStrata", () => 
   const opts = getCompatibleBackendSelectOptions(model, CATALOG_OPTIONS, "llama.cpp");
   assert.deepEqual(
     opts.map((o) => o.value),
-    ["llama.cpp", "ik_llama.cpp", "rustingstrata"],
+    ["llama.cpp", "rustingstrata"],
   );
 });
 
@@ -185,6 +184,6 @@ test("keeps currently selected incompatible backend visible with hint so user ca
   assert.equal(opts[0].hint, "Not compatible with this model");
   assert.deepEqual(
     opts.slice(1).map((o) => o.value),
-    ["llama.cpp", "ik_llama.cpp"],
+    ["llama.cpp"],
   );
 });

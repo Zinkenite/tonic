@@ -734,6 +734,15 @@ export const App: React.FC = () => {
               try { notify("info", await api.probeBackend(backend, variant)); }
               catch (err) { notify("error", String(err)); }
             }}
+            onSetupBasaltRuntime={async () => {
+              try {
+                const msg = await api.setupBasaltRuntime();
+                notify("info", msg);
+                await refreshBackends(false);
+              } catch (err) {
+                notify("error", String(err));
+              }
+            }}
             backends={backends}
             loading={backendsLoading}
             system={system}

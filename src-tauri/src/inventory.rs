@@ -63,6 +63,7 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
                 }
             }
             "GGML" => ("whisper.cpp", "stt"),
+            "Basalt" => ("basalt-ampere", "chat"),
             "Safetensors (audio.cpp)" => {
                 let task = item
                     .detected_audio
@@ -138,6 +139,9 @@ pub fn scan_local_models(state: &AppState) -> Vec<LocalModel> {
             mmproj_path: ov.and_then(|o| o.mmproj_path.clone()),
             rustingstrata: ov
                 .and_then(|o| o.rustingstrata.as_ref())
+                .and_then(|opts| opts.normalized()),
+            basalt: ov
+                .and_then(|o| o.basalt.as_ref())
                 .and_then(|opts| opts.normalized()),
             audiocpp,
             detected_audio_family,
@@ -233,26 +237,52 @@ fn tokenize_model_stem(stem: &str) -> Vec<String> {
 
 /// Only expose the entry point of a complete split model.
 pub(crate) fn model_parts(path: &Path, filename: &str) -> Option<Vec<PathBuf>> {
-    static SPLIT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let re =
-        SPLIT.get_or_init(|| regex::Regex::new(r"(?i)-([0-9]{5})-of-([0-9]{5})\.gguf$").unwrap());
-    let Some(parts) = re.captures(filename) else {
-        return Some(vec![path.to_owned()]);
-    };
-    let count = parts[2].parse::<usize>().ok()?;
-    if &parts[1] != "00001" || count == 0 {
-        return None;
+    static GGUF_SPLIT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let gguf_re = GGUF_SPLIT
+        .get_or_init(|| regex::Regex::new(r"(?i)-([0-9]{5})-of-([0-9]{5})\.gguf$").unwrap());
+    if let Some(parts) = gguf_re.captures(filename) {
+        let count = parts[2].parse::<usize>().ok()?;
+        if &parts[1] != "00001" || count == 0 {
+            return None;
+        }
+        let digits = parts.get(1)?.range();
+        return Some(
+            (1..=count)
+                .map(|i| {
+                    let mut name = filename.to_owned();
+                    name.replace_range(digits.clone(), &format!("{i:05}"));
+                    path.with_file_name(name)
+                })
+                .collect(),
+        );
     }
-    let digits = parts.get(1)?.range();
-    Some(
-        (1..=count)
-            .map(|i| {
-                let mut name = filename.to_owned();
-                name.replace_range(digits.clone(), &format!("{i:05}"));
-                path.with_file_name(name)
-            })
-            .collect(),
-    )
+
+    static BASALT_SPLIT: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let basalt_re =
+        BASALT_SPLIT.get_or_init(|| regex::Regex::new(r"(?i)-([0-9]{2,})\.basalt$").unwrap());
+    if let Some(parts) = basalt_re.captures(filename) {
+        let part_str = &parts[1];
+        let part_num = part_str.parse::<usize>().ok()?;
+        if part_num != 1 {
+            return None;
+        }
+        let width = part_str.len();
+        let digits = parts.get(1)?.range();
+        let mut found = vec![path.to_owned()];
+        for i in 2..=999usize {
+            let mut name = filename.to_owned();
+            name.replace_range(digits.clone(), &format!("{i:0width$}"));
+            let next = path.with_file_name(name);
+            if next.is_file() {
+                found.push(next);
+            } else {
+                break;
+            }
+        }
+        return Some(found);
+    }
+
+    Some(vec![path.to_owned()])
 }
 
 fn model_bytes(path: &Path, filename: &str) -> Option<u64> {
@@ -431,6 +461,8 @@ fn discover(state: &AppState, roots: &[PathBuf]) -> Vec<Found> {
             } else {
                 let format = if lower.ends_with(".gguf") {
                     "GGUF"
+                } else if lower.ends_with(".basalt") {
+                    "Basalt"
                 } else if lower.ends_with(".bin")
                     && (lower.contains("ggml") || lower.contains("whisper"))
                 {
@@ -906,5 +938,29 @@ mod tests {
         assert_eq!(sf.1, "tts");
         assert_eq!(sf.2.as_deref(), Some("custom_voice"));
         assert!(detect_audiocpp_safetensors_dir(&tok_dir).is_none());
+    }
+
+    #[test]
+    fn basalt_single_and_multipart_packs_resolve_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let single = dir.path().join("Qwen4-35B-A3B-NVFP4.basalt");
+        std::fs::write(&single, b"12345").unwrap();
+        assert_eq!(
+            model_parts(&single, "Qwen4-35B-A3B-NVFP4.basalt"),
+            Some(vec![single.clone()])
+        );
+        assert_eq!(model_bytes(&single, "Qwen4-35B-A3B-NVFP4.basalt"), Some(5));
+
+        let p1 = dir.path().join("BigPack-01.basalt");
+        let p2 = dir.path().join("BigPack-02.basalt");
+        std::fs::write(&p1, b"abcd").unwrap();
+        std::fs::write(&p2, b"efghij").unwrap();
+        assert_eq!(
+            model_parts(&p1, "BigPack-01.basalt"),
+            Some(vec![p1.clone(), p2.clone()])
+        );
+        assert_eq!(model_bytes(&p1, "BigPack-01.basalt"), Some(10));
+        // Secondary part is skipped to avoid duplicate entries
+        assert_eq!(model_parts(&p2, "BigPack-02.basalt"), None);
     }
 }

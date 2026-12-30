@@ -4,12 +4,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronRight,
   Copy,
   ExternalLink,
   FolderOpen,
-  Info,
   MessageSquare,
   Mic,
   Play,
@@ -67,6 +65,11 @@ import {
   type AudioCppComputeBackend,
   type AudioCppOptions,
   type BackendsPayload,
+  type BasaltDrafterMode,
+  type BasaltKvFormat,
+  type BasaltOptions,
+  type BasaltPleIoMode,
+  type BasaltVisionMode,
   type ConcurrencyMode,
   type GpuFitMode,
   type KvCachePreset,
@@ -139,6 +142,14 @@ export interface LocalModelFormState {
   formStrataPleRows: "" | RustingStrataPleRows;
   formStrataArena: boolean;
   formStrataEnableWebui: boolean;
+  formBasaltKv: "" | BasaltKvFormat;
+  formBasaltKvResident: string;
+  formBasaltVision: "" | BasaltVisionMode;
+  formBasaltDrafter: "" | BasaltDrafterMode;
+  formBasaltPleIo: "" | BasaltPleIoMode;
+  formBasaltVramReserveMib: string;
+  formBasaltRamReserveMib: string;
+  formBasaltPersistProfile: boolean;
   formAudioFamily: string;
   formAudioTask: string;
   formAudioComputeBackend: "" | AudioCppComputeBackend;
@@ -284,6 +295,77 @@ function sameRustingStrataOptions(
   );
 }
 
+export function buildBasaltOptionsFromForm(
+  form: LocalModelFormState,
+): BasaltOptions | null {
+  if (form.formBackend !== "basalt-ampere") return null;
+  const kv = form.formBasaltKv || null;
+  const parsedKvRes = form.formBasaltKvResident.trim()
+    ? Number(form.formBasaltKvResident)
+    : null;
+  const kvResident =
+    parsedKvRes !== null && Number.isInteger(parsedKvRes) && parsedKvRes >= 20480
+      ? parsedKvRes
+      : null;
+  const vision = form.formBasaltVision || null;
+  const drafter = form.formBasaltDrafter || null;
+  const pleIo = form.formBasaltPleIo || null;
+  const parsedVram = form.formBasaltVramReserveMib.trim()
+    ? Number(form.formBasaltVramReserveMib)
+    : null;
+  const vramReserveMib =
+    parsedVram !== null && Number.isInteger(parsedVram) && parsedVram >= 0
+      ? parsedVram
+      : null;
+  const parsedRam = form.formBasaltRamReserveMib.trim()
+    ? Number(form.formBasaltRamReserveMib)
+    : null;
+  const ramReserveMib =
+    parsedRam !== null && Number.isInteger(parsedRam) && parsedRam >= 0
+      ? parsedRam
+      : null;
+  const persistExpertProfile = form.formBasaltPersistProfile ? true : null;
+
+  if (
+    !kv &&
+    kvResident === null &&
+    !vision &&
+    !drafter &&
+    !pleIo &&
+    vramReserveMib === null &&
+    ramReserveMib === null &&
+    !persistExpertProfile
+  ) {
+    return null;
+  }
+  return {
+    ...(kv ? { kv } : {}),
+    ...(kvResident !== null ? { kvResident } : {}),
+    ...(vision ? { vision } : {}),
+    ...(drafter ? { drafter } : {}),
+    ...(pleIo ? { pleIo } : {}),
+    ...(vramReserveMib !== null ? { vramReserveMib } : {}),
+    ...(ramReserveMib !== null ? { ramReserveMib } : {}),
+    ...(persistExpertProfile ? { persistExpertProfile } : {}),
+  };
+}
+
+function sameBasaltOptions(
+  a: BasaltOptions | null | undefined,
+  b: BasaltOptions | null | undefined,
+): boolean {
+  return (
+    (a?.kv ?? null) === (b?.kv ?? null) &&
+    (a?.kvResident ?? null) === (b?.kvResident ?? null) &&
+    (a?.vision ?? null) === (b?.vision ?? null) &&
+    (a?.drafter ?? null) === (b?.drafter ?? null) &&
+    (a?.pleIo ?? null) === (b?.pleIo ?? null) &&
+    (a?.vramReserveMib ?? null) === (b?.vramReserveMib ?? null) &&
+    (a?.ramReserveMib ?? null) === (b?.ramReserveMib ?? null) &&
+    Boolean(a?.persistExpertProfile) === Boolean(b?.persistExpertProfile)
+  );
+}
+
 export function deriveGpuOffloadMode(m: LocalModel): GpuOffloadUiMode {
   if (m.gpuLayers === null || m.gpuLayers === undefined) return "auto-fit";
   if (m.gpuLayers === 0) return "cpu";
@@ -335,6 +417,24 @@ export function buildFormFromModel(m: LocalModel): LocalModelFormState {
     formStrataPleRows: m.rustingstrata?.pleRows ?? "",
     formStrataArena: Boolean(m.rustingstrata?.arena),
     formStrataEnableWebui: Boolean(m.rustingstrata?.enableWebui),
+    formBasaltKv: m.basalt?.kv ?? "",
+    formBasaltKvResident:
+      m.basalt?.kvResident !== null && m.basalt?.kvResident !== undefined
+        ? String(m.basalt.kvResident)
+        : "",
+    formBasaltVision: m.basalt?.vision ?? "",
+    formBasaltDrafter: m.basalt?.drafter ?? "",
+    formBasaltPleIo: m.basalt?.pleIo ?? "",
+    formBasaltVramReserveMib:
+      m.basalt?.vramReserveMib !== null &&
+      m.basalt?.vramReserveMib !== undefined
+        ? String(m.basalt.vramReserveMib)
+        : "",
+    formBasaltRamReserveMib:
+      m.basalt?.ramReserveMib !== null && m.basalt?.ramReserveMib !== undefined
+        ? String(m.basalt.ramReserveMib)
+        : "",
+    formBasaltPersistProfile: Boolean(m.basalt?.persistExpertProfile),
     formAudioFamily: m.audiocpp?.family ?? "",
     formAudioTask: m.audiocpp?.audioTask ?? "",
     formAudioComputeBackend: m.audiocpp?.computeBackend ?? "",
@@ -404,6 +504,10 @@ export function isModelFormDirty(
     !sameRustingStrataOptions(
       buildRustingStrataOptionsFromForm(form),
       model.backendId === "rustingstrata" ? model.rustingstrata : null,
+    ) ||
+    !sameBasaltOptions(
+      buildBasaltOptionsFromForm(form),
+      model.backendId === "basalt-ampere" ? model.basalt : null,
     ) ||
     !sameAudioCppOptions(
       buildAudioCppOptionsFromForm(form),
@@ -556,7 +660,9 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
 
   const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
   const isRustingStrata = form.formBackend === "rustingstrata";
+  const isBasalt = form.formBackend === "basalt-ampere";
   const isAudioCpp = form.formBackend === "audio.cpp";
+  const [showBasaltAdvanced, setShowBasaltAdvanced] = useState(false);
   const routerBaseUrl = routerStatus?.endpointUrl
     ? routerStatus.endpointUrl.replace(/\/v1\/?$/, "")
     : routerStatus?.uiUrl
@@ -608,9 +714,6 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
     : selectedBackendMeta?.variants.find(
         (v) => v.id === selectedBackendMeta.autoVariant,
       );
-  const effectiveBackendNote =
-    selectedBackendMeta?.runtimeNote ??
-    (form.formBackend === model.backendId ? model.backendNote : null);
   const activeVariantCliCaps = selectedVariantMeta?.cliCaps ?? null;
   const activeVariantRuntimeStatus = selectedVariantMeta?.runtimeStatus ?? null;
   const supportsFitFlag = Boolean(activeVariantCliCaps?.supportsFit);
@@ -764,6 +867,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
       form.formCustomCmd.trim() !== "" ||
       (isRustingStrata &&
         (form.formStrataGpuBackend || strataTuningActiveCount > 0)) ||
+      (isBasalt && buildBasaltOptionsFromForm(form) !== null) ||
       (isAudioCpp &&
         (form.formAudioFamily.trim() !== "" ||
           form.formAudioTask.trim() !== "" ||
@@ -1268,8 +1372,7 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                         {model.ggufMeta?.architecture}
                       </span>{" "}
                       is not supported by RustingStrata and will fail to load.
-                      Use <span className="font-mono">llama.cpp</span> or{" "}
-                      <span className="font-mono">ik_llama.cpp</span> instead.
+                      Use <span className="font-mono">llama.cpp</span> instead.
                     </span>
                   </div>
                 ) : activeVariantRuntimeStatus?.level === "warning" ? (
@@ -1279,31 +1382,13 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                   </div>
                 ) : null
               ) : (
-                <>
-                  {effectiveBackendNote && (
-                    <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-500/8 border border-amber-500/25 text-xs text-amber-200/90">
-                      <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      <span>{effectiveBackendNote}</span>
-                    </div>
-                  )}
-
-                  {activeVariantRuntimeStatus && (
-                    <div
-                      className={`flex items-start gap-2.5 p-3 rounded-xl border text-xs ${
-                        activeVariantRuntimeStatus.level === "ready"
-                          ? "bg-emerald-500/8 border-emerald-500/25 text-emerald-200/90"
-                          : "bg-amber-500/8 border-amber-500/25 text-amber-200/90"
-                      }`}
-                    >
-                      {activeVariantRuntimeStatus.level === "ready" ? (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-                      )}
-                      <span>{activeVariantRuntimeStatus.message}</span>
-                    </div>
-                  )}
-                </>
+                activeVariantRuntimeStatus &&
+                activeVariantRuntimeStatus.level !== "ready" && (
+                  <div className="flex items-start gap-2.5 p-3 rounded-xl border text-xs bg-amber-500/8 border-amber-500/25 text-amber-200/90">
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                    <span>{activeVariantRuntimeStatus.message}</span>
+                  </div>
+                )
               )}
 
               {/* Section 1: Runtime & Memory (Always Visible) */}
@@ -1654,6 +1739,255 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                           <p className="text-[11px] text-rose-300 mt-1">
                             Enter a positive whole number.
                           </p>
+                        )}
+                      </div>
+                    </>
+                  )}
+
+                  {isBasalt && !form.formCustomCmd.trim() && (
+                    <>
+                      <p className="sm:col-span-2 text-[11px] text-[#8b95aa] leading-relaxed">
+                        Auto-tuning is active — leave fields on{" "}
+                        <span className="font-mono text-[#c5cfe0]">Auto</span>{" "}
+                        for best out-of-the-box speed, or override context/KV to
+                        trade memory.
+                      </p>
+
+                      <div>
+                        <label className="block text-xs text-[#8b95aa] mb-1.5">
+                          Context Length (--max-context)
+                        </label>
+                        <Select
+                          value={form.formCtx}
+                          onChange={(val) => patch({ formCtx: val })}
+                          options={[
+                            { value: "", label: "Auto (engine default · 8K)" },
+                            { value: "8192", label: "8,192 (8K)" },
+                            { value: "16384", label: "16,384 (16K)" },
+                            { value: "32768", label: "32,768 (32K)" },
+                            { value: "65536", label: "65,536 (64K)" },
+                            { value: "131072", label: "131,072 (128K)" },
+                            { value: "262144", label: "262,144 (256K)" },
+                          ]}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-[#8b95aa] mb-1.5">
+                          KV Cache Format (--kv)
+                        </label>
+                        <Select
+                          value={form.formBasaltKv}
+                          onChange={(val) =>
+                            patch({ formBasaltKv: val as "" | BasaltKvFormat })
+                          }
+                          options={[
+                            { value: "", label: "Auto (engine default)" },
+                            {
+                              value: "int8",
+                              label: "int8 (Recommended · half VRAM)",
+                            },
+                            {
+                              value: "k8v4",
+                              label: "k8v4 (Best for 8–16 GB GPUs)",
+                            },
+                            { value: "nvfp4", label: "nvfp4 (4-bit rotated)" },
+                            { value: "fp8", label: "fp8 (DeepSeek / Gemma / Mistral)" },
+                            { value: "fp16", label: "fp16 (Uncompressed)" },
+                            { value: "k8v5", label: "k8v5 (Experimental)" },
+                          ]}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-[#8b95aa] mb-1.5">
+                          Parallel Slots (--max-running)
+                        </label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={64}
+                          step={1}
+                          value={form.slots}
+                          onChange={(e) => patch({ slots: e.target.value })}
+                          placeholder="Auto (1 · lowest VRAM reserve)"
+                          className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block text-xs text-[#8b95aa] mb-1.5">
+                          Vision Projector (--vision)
+                        </label>
+                        <Select
+                          value={form.formBasaltVision}
+                          onChange={(val) =>
+                            patch({
+                              formBasaltVision: val as "" | BasaltVisionMode,
+                            })
+                          }
+                          options={[
+                            { value: "", label: "Auto (off unless needed)" },
+                            {
+                              value: "dynamic",
+                              label: "Dynamic (loads on demand)",
+                            },
+                            { value: "cpu", label: "CPU (keeps VRAM free)" },
+                          ]}
+                        />
+                      </div>
+
+                      <div className="sm:col-span-2 rounded-xl border border-[#1e2636] bg-[#0e131d] overflow-hidden">
+                        <button
+                          type="button"
+                          onClick={() => setShowBasaltAdvanced((v) => !v)}
+                          className="w-full flex items-center justify-between px-3.5 py-2.5 text-left hover:bg-[#141b29] transition-colors cursor-pointer"
+                        >
+                          <div className="flex items-center gap-2">
+                            <ChevronRight
+                              className={`w-3.5 h-3.5 text-[#8b95aa] transition-transform ${
+                                showBasaltAdvanced ? "rotate-90" : ""
+                              }`}
+                            />
+                            <span className="text-xs font-medium text-[#d5deed]">
+                              Advanced Basalt Overrides
+                            </span>
+                            <span className="text-[11px] text-[#6d788e]">
+                              Leave on Auto to preserve native auto-tuning
+                            </span>
+                          </div>
+                        </button>
+                        {showBasaltAdvanced && (
+                          <div className="px-3.5 pb-3.5 pt-2 border-t border-[#1c2434] grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                KV Streaming Cells (--kv-resident)
+                              </label>
+                              <input
+                                type="number"
+                                min={20480}
+                                step={1024}
+                                value={form.formBasaltKvResident}
+                                onChange={(e) =>
+                                  patch({
+                                    formBasaltKvResident: e.target.value,
+                                  })
+                                }
+                                placeholder="Auto (off · min 20480)"
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                Speculative Drafter (--drafter)
+                              </label>
+                              <Select
+                                value={form.formBasaltDrafter}
+                                onChange={(val) =>
+                                  patch({
+                                    formBasaltDrafter:
+                                      val as "" | BasaltDrafterMode,
+                                  })
+                                }
+                                options={[
+                                  {
+                                    value: "",
+                                    label: "Auto (pack default drafter)",
+                                  },
+                                  {
+                                    value: "dmtp",
+                                    label: "dmtp (MTP + DFlash 2 hybrid)",
+                                  },
+                                  { value: "dflash2", label: "dflash2" },
+                                  { value: "mtp", label: "mtp" },
+                                  {
+                                    value: "off",
+                                    label: "Off (--spec 0)",
+                                  },
+                                ]}
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                PLE N-Gram Table I/O (--ple-io)
+                              </label>
+                              <Select
+                                value={form.formBasaltPleIo}
+                                onChange={(val) =>
+                                  patch({
+                                    formBasaltPleIo:
+                                      val as "" | BasaltPleIoMode,
+                                  })
+                                }
+                                options={[
+                                  { value: "", label: "Auto (direct SSD)" },
+                                  {
+                                    value: "direct",
+                                    label: "direct (zero RAM overhead)",
+                                  },
+                                  {
+                                    value: "ram",
+                                    label: "ram (lock table in RAM)",
+                                  },
+                                ]}
+                              />
+                            </div>
+                            <div className="flex items-end pb-1">
+                              <label className="inline-flex items-center gap-2 text-xs text-[#c5cfe0] cursor-pointer select-none">
+                                <input
+                                  type="checkbox"
+                                  checked={form.formBasaltPersistProfile}
+                                  onChange={(e) =>
+                                    patch({
+                                      formBasaltPersistProfile:
+                                        e.target.checked,
+                                    })
+                                  }
+                                  className="rounded border-[#33486b] bg-[#131822] text-[#f5a623] focus:ring-0"
+                                />
+                                <span>
+                                  Persist adaptive expert profile across
+                                  restarts
+                                </span>
+                              </label>
+                            </div>
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                VRAM Reserve MiB (--vram-reserve-mib)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step={64}
+                                value={form.formBasaltVramReserveMib}
+                                onChange={(e) =>
+                                  patch({
+                                    formBasaltVramReserveMib: e.target.value,
+                                  })
+                                }
+                                placeholder="Auto (model default)"
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs text-[#8b95aa] mb-1.5">
+                                RAM Reserve MiB (--ram-reserve-mib)
+                              </label>
+                              <input
+                                type="number"
+                                min={0}
+                                step={256}
+                                value={form.formBasaltRamReserveMib}
+                                onChange={(e) =>
+                                  patch({
+                                    formBasaltRamReserveMib: e.target.value,
+                                  })
+                                }
+                                placeholder="Auto (2048 MiB)"
+                                className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
+                              />
+                            </div>
+                          </div>
                         )}
                       </div>
                     </>
@@ -2501,11 +2835,13 @@ export const LocalModelDetail: React.FC<LocalModelDetailProps> = ({
                           patch({ formExtraArgs: e.target.value })
                         }
                         placeholder={
-                          isRustingStrata
-                            ? "Example: --backend vulkan --kv-host all --threads 8"
-                            : supportsLlmFlags
-                              ? "Example: --flash-attn on --threads 8"
-                              : "Optional CLI flags passed to the backend binary"
+                          isBasalt
+                            ? "Example: --kv int8 --max-context 32768 --vision dynamic"
+                            : isRustingStrata
+                              ? "Example: --backend vulkan --kv-host all --threads 8"
+                              : supportsLlmFlags
+                                ? "Example: --flash-attn on --threads 8"
+                                : "Optional CLI flags passed to the backend binary"
                         }
                         className="w-full px-3 py-2 rounded-lg bg-[#131822] border border-[#232c3d] text-xs font-mono text-[#e6ecf5] focus:outline-none focus:border-[#f5a623]"
                       />

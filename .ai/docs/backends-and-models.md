@@ -7,11 +7,11 @@ Tonic separates **inference runtimes** (`src-tauri/src/backends.rs`) from **mode
 `BACKEND_CATALOG` in `src-tauri/src/backends.rs` is a static list of Windows x64 upstream GitHub release specs. Each `BackendSpec` defines:
 
 - `id`, `category` (`router` | `llm` | `tts` | `stt` | `image`), `repo` (`owner/repo`), `primary_binary`, `routable`, optional `runtime_note`, and `variants`.
-- Each `VariantSpec` supplies a regex `asset_pattern` and an optional `companion_asset_pattern` (used to auto-download `cudart` DLL archives alongside CUDA builds for `llama.cpp`, `ik_llama.cpp`, `audio.cpp`, and `stable-diffusion.cpp`).
+- Each `VariantSpec` supplies a regex `asset_pattern` and an optional `companion_asset_pattern` (used to auto-download `cudart` DLL archives alongside CUDA builds for `llama.cpp`, `audio.cpp`, and `stable-diffusion.cpp`).
 - **Release selection:** `fetch_repo_release` fetches the 10 most recent GitHub releases and picks the newest release containing at least one asset matching any configured variant regex (falling back to the first release with `"win"` in an asset name).
 - **Archive formats & direct executables:** `extract_archive_with_progress` in `archives.rs` supports `.zip`, `.tar.bz2`/`.tbz2`, and `.tar.gz`/`.tgz`. `stage_downloaded_asset` in `backends.rs` also stages direct `.exe` release assets (such as `rustingstrata-windows-x86_64.exe`) as `spec.primary_binary`.
 - **Routable vs. non-routable backends:**
-  - `routable: true` (`llama.cpp`, `ik_llama.cpp`, `rustingstrata`, `whisper.cpp`, `sherpa-onnx`, `audio.cpp`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
+  - `routable: true` (`llama.cpp`, `rustingstrata`, `basalt-ampere`, `whisper.cpp`, `sherpa-onnx`, `audio.cpp`, `stable-diffusion.cpp`) means `llama_swap.rs` knows how to generate a `llama-swap` `cmd` for it.
   - `routable: false` (`llama-swap` itself, or any future library/CLI runtime) means models assigned to that backend are **not** emitted into `llama-swap-config.yaml` unless the user sets a per-model `customCmd` or switches the model to a `CustomBackend`.
 
 ### Variant selection
@@ -32,6 +32,7 @@ The [GGUF directory reader](../../src-tauri/src/capabilities/tensors.rs) records
 | Detected format | Matching rule | Default backend | Default task |
 | --- | --- | --- | --- |
 | GGUF | `*.gguf` (skips filenames containing `mmproj`) | `audio.cpp` when `audiocpp.model_spec.*` metadata or audio.cpp family name is present; `stable-diffusion.cpp` for `flux`/`sdxl`/`sd3`/`stable-diffusion`; otherwise `llama.cpp` | `tts`, `stt`, `audio`, `image`, `embed`, `vision`, or `chat` |
+| Basalt | `*.basalt` (single-file packs or `-01.basalt` entry point for multi-part packs; secondary `-02.basalt`+ parts are grouped under part 1) | `basalt-ampere` | `chat` |
 | Whisper GGML | `*.bin` containing `ggml` or `whisper`, size >= 10 MB | `whisper.cpp` | `stt` |
 | Sherpa-ONNX directory | Folder containing `*.onnx` and `tokens.txt` (deduplicated per folder) | `sherpa-onnx` | `stt` |
 | Safetensors (`audio.cpp`) directory | Folder containing `config.json` with a supported `audio.cpp` `model_type` (e.g. `qwen3_tts`, `qwen3_asr`) and `*.safetensors` (ancestors deduplicated so nested `speech_tokenizer/` is not split) | `audio.cpp` | `tts` or `stt` |
@@ -48,7 +49,7 @@ Changing `sanitize_model_id` or how stems/folders map to IDs will orphan existin
 
 ## Model browser recommendations
 
-[Browser ranking](../../src/lib/advisor/browser.ts) compares complete GGUF variants for llama.cpp and ik_llama.cpp. It uses the shared memory estimator with F16 KV, a selected context and an optional largest projector. Mixed filename families intentionally fall back to generic geometry. Incomplete splits cannot win or start downloads. The inventory exposes only the first part after all parts arrive. The delete confirmation covers the full set.
+[Browser ranking](../../src/lib/advisor/browser.ts) compares complete GGUF variants for llama.cpp. It uses the shared memory estimator with F16 KV, a selected context and an optional largest projector. Mixed filename families intentionally fall back to generic geometry. Incomplete splits cannot win or start downloads. The inventory exposes only the first part after all parts arrive. The delete confirmation covers the full set.
 
 The browser models an idle machine with one dedicated GPU and reserve, and shows live pressure separately. [Hardware profiles](../../src/lib/hardware.ts) approximate bandwidth. Windows uses NVIDIA telemetry first, then DXGI dedicated memory and finally WMI. Unknown active expert counts lower confidence. Speed intervals are heuristics. The latest successful optional benchmark supplies a bounded local correction for matching hardware, offload and architecture classes. These scores compare hardware suitability and quantization fidelity, and do not assess task quality across model families.
 

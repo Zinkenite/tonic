@@ -53,6 +53,9 @@ function matchesCustomExtensions(
   if (model.format === "Safetensors (audio.cpp)") {
     return exts.includes(".safetensors");
   }
+  if (model.format === "Basalt") {
+    return exts.includes(".basalt");
+  }
   const lowerPath = model.filePath.toLowerCase();
   return exts.some((ext) => lowerPath.endsWith(ext));
 }
@@ -108,12 +111,13 @@ export function isBackendCompatibleWithModel(
       if (isDiffusionGguf) return true;
       return !isAudioCppGguf && !isKnownLlmGguf;
     case "llama.cpp":
-    case "ik_llama.cpp":
       return format === "GGUF" && !isAudioCppGguf && !isDiffusionGguf;
     case "rustingstrata":
       if (format !== "GGUF" || isAudioCppGguf || isDiffusionGguf) return false;
       if (model.task === "embed") return false;
       return isRustingStrataSupportedArch(model.ggufMeta?.architecture) !== false;
+    case "basalt-ampere":
+      return format === "Basalt";
     default:
       return true;
   }

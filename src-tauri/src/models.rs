@@ -40,6 +40,8 @@ pub struct LocalModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rustingstrata: Option<crate::state::RustingStrataOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basalt: Option<crate::state::BasaltOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audiocpp: Option<crate::state::AudioCppOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_audio_family: Option<String>,
@@ -276,7 +278,7 @@ pub fn delete_local_model(state: &AppState, model_id: &str, file_path: &str) -> 
         .map(PathBuf::from)
         .collect::<Vec<_>>();
     let path = deletion_target(&model, &roots)?;
-    let parts = if model.format == "GGUF" {
+    let parts = if model.format == "GGUF" || model.format == "Basalt" {
         crate::inventory::model_parts(
             &path,
             &path
@@ -1529,6 +1531,17 @@ fn hf_pipeline_tag_for_task(
 
 fn build_hf_search_query(query: &str, format_filter: &str) -> Option<String> {
     let trimmed = query.trim();
+    if format_filter == "basalt" {
+        if trimmed.is_empty() {
+            return Some("Basalt".to_string());
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        return if lower.contains("basalt") {
+            Some(trimmed.to_string())
+        } else {
+            Some(format!("{} Basalt", trimmed))
+        };
+    }
     if format_filter == "whisper" {
         if trimmed.is_empty() {
             return Some("whisper ggml".to_string());
@@ -1652,6 +1665,25 @@ fn infer_hf_backend_and_task_with_meta(
             | Some("summarization")
             | Some("translation")
     );
+
+    let has_basalt_files = siblings
+        .map(|files| {
+            files
+                .iter()
+                .any(|f| f.to_ascii_lowercase().ends_with(".basalt"))
+        })
+        .unwrap_or(false);
+    let has_basalt = has_basalt_files
+        || repo_lower.ends_with("-basalt")
+        || repo_lower.ends_with("_basalt")
+        || repo_lower.contains("-basalt-");
+    if has_basalt {
+        let is_vision = matches!(pipeline_tag, Some("image-text-to-text"));
+        return (
+            "basalt-ampere".to_string(),
+            if is_vision { "vision" } else { "chat" }.to_string(),
+        );
+    }
 
     let has_gguf_files = siblings
         .map(|files| {
@@ -1883,10 +1915,11 @@ fn is_downloadable_hf_file(rfilename: &str, inferred_backend: &str) -> bool {
         return lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper"));
     }
 
-    if (lower.ends_with(".gguf")
-        && (inferred_backend == "llama.cpp"
-            || inferred_backend == "audio.cpp"
-            || !lower.contains("whisper")))
+    if lower.ends_with(".basalt")
+        || (lower.ends_with(".gguf")
+            && (inferred_backend == "llama.cpp"
+                || inferred_backend == "audio.cpp"
+                || !lower.contains("whisper")))
         || lower.ends_with(".onnx")
         || (lower.ends_with(".bin") && (lower.contains("ggml") || lower.contains("whisper")))
     {

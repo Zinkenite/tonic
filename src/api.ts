@@ -95,6 +95,7 @@ export const api = {
       (event) => handler(event.payload),
     ),
   probeBackend: (backendId: string, variantId: string) => invoke<string>("probe_backend", { backendId, variantId }),
+  setupBasaltRuntime: () => invoke<string>("setup_basalt_runtime"),
   installBackendVariant: (backendId: string, variantId: string) =>
     invoke("install_backend_variant", { backendId, variantId }),
   uninstallBackendVariant: (backendId: string, variantId: string) =>

@@ -117,9 +117,27 @@ async fn probe_backend(
             rt.probe_summary()
         ));
     }
+    if backend_id == "basalt-ampere" {
+        let rt = llama_swap::inspect_basalt_runtime(&state);
+        return Ok(format!(
+            "Basalt-Ampere launched successfully. {}",
+            rt.probe_summary()
+        ));
+    }
     Ok(format!(
         "{backend_id} ({variant_id}) launched successfully. Model loading was not tested."
     ))
+}
+
+#[tauri::command]
+async fn setup_basalt_runtime(state: State<'_, AppState>) -> Result<String, String> {
+    let state_clone = state.inner().clone();
+    let result =
+        tokio::task::spawn_blocking(move || llama_swap::setup_basalt_runtime(&state_clone))
+            .await
+            .map_err(|e| format!("Basalt runtime setup task failed: {e}"))??;
+    let _ = llama_swap::sync_config(&state).await;
+    Ok(result)
 }
 
 #[tauri::command]
@@ -671,6 +689,7 @@ pub fn run() {
             advisor::rustingstrata_calibrate,
             advisor::rustingstrata_delete_calibration,
             probe_backend,
+            setup_basalt_runtime,
             install_backend_variant,
             uninstall_backend_variant,
             add_custom_backend,

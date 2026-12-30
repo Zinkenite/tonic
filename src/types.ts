@@ -69,6 +69,22 @@ export interface RustingStrataCalibrationProgressEvent {
   line: string;
 }
 
+export type BasaltKvFormat = "int8" | "k8v4" | "nvfp4" | "fp8" | "fp16" | "k8v5";
+export type BasaltVisionMode = "dynamic" | "cpu";
+export type BasaltDrafterMode = "dmtp" | "dflash2" | "mtp" | "off";
+export type BasaltPleIoMode = "direct" | "ram";
+
+export interface BasaltOptions {
+  kv?: BasaltKvFormat | null;
+  kvResident?: number | null;
+  vision?: BasaltVisionMode | null;
+  drafter?: BasaltDrafterMode | null;
+  pleIo?: BasaltPleIoMode | null;
+  vramReserveMib?: number | null;
+  ramReserveMib?: number | null;
+  persistExpertProfile?: boolean | null;
+}
+
 export interface AudioCppOptions {
   family?: string | null;
   audioTask?: string | null;
@@ -278,6 +294,7 @@ export interface LocalModel {
   kvCachePreset: KvCachePreset | null;
   mmprojPath: string | null;
   rustingstrata?: RustingStrataOptions | null;
+  basalt?: BasaltOptions | null;
   audiocpp?: AudioCppOptions | null;
   detectedAudioFamily?: string | null;
   detectedAudioTask?: string | null;
@@ -308,6 +325,7 @@ export interface ModelOverride {
   kvCachePreset?: KvCachePreset | null;
   mmprojPath?: string | null;
   rustingstrata?: RustingStrataOptions | null;
+  basalt?: BasaltOptions | null;
   audiocpp?: AudioCppOptions | null;
   extraArgs: string;
   ttlSecs: number | null;

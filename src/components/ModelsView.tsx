@@ -32,6 +32,7 @@ import {
 import { DiscoverModelDetail } from "./models/DiscoverModelDetail";
 import {
   buildAudioCppOptionsFromForm,
+  buildBasaltOptionsFromForm,
   buildFormFromModel,
   buildRustingStrataOptionsFromForm,
   computeGpuLayersAndFit,
@@ -86,7 +87,7 @@ interface ModelsViewProps {
 
 type ViewMode = "library" | "discover";
 type TaskFilter = "all" | "chat" | "vision" | "tts" | "stt" | "audio" | "image" | "embed";
-type HfFormatFilter = "gguf" | "audiocpp" | "whisper" | "onnx" | "all";
+type HfFormatFilter = "gguf" | "basalt" | "audiocpp" | "whisper" | "onnx" | "all";
 type LocalSort = "runtime" | "name" | "size-desc" | "size-asc";
 type HfSort = "downloads" | "likes" | "lastModified" | "trendingScore";
 
@@ -111,6 +112,14 @@ const EMPTY_FORM: LocalModelFormState = {
   formStrataPleRows: "",
   formStrataArena: false,
   formStrataEnableWebui: false,
+  formBasaltKv: "",
+  formBasaltKvResident: "",
+  formBasaltVision: "",
+  formBasaltDrafter: "",
+  formBasaltPleIo: "",
+  formBasaltVramReserveMib: "",
+  formBasaltRamReserveMib: "",
+  formBasaltPersistProfile: false,
   formAudioFamily: "",
   formAudioTask: "",
   formAudioComputeBackend: "",
@@ -656,6 +665,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
     setSavingConfig(true);
     try {
       const supportsLlmFlags = LLM_FLAG_BACKENDS.has(form.formBackend);
+      const isBasalt = form.formBackend === "basalt-ampere";
       const { gpuLayers, gpuFitMode } = computeGpuLayersAndFit(
         form.formGpuOffloadMode,
         form.formGpuLayers,
@@ -683,14 +693,16 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
         backendId: form.formBackend || null,
         variantId: form.formVariant || null,
         parallelSlots:
-          supportsLlmFlags && form.slots ? Number(form.slots) : null,
-        ctxSize: supportsLlmFlags && form.formCtx ? Number(form.formCtx) : null,
+          (supportsLlmFlags || isBasalt) && form.slots ? Number(form.slots) : null,
+        ctxSize:
+          (supportsLlmFlags || isBasalt) && form.formCtx ? Number(form.formCtx) : null,
         gpuLayers: supportsLlmFlags ? gpuLayers : null,
         gpuFitMode: supportsLlmFlags ? gpuFitMode : null,
         kvCachePreset:
           supportsLlmFlags && form.formKvCache ? form.formKvCache : null,
         mmprojPath: mmprojOverride,
         rustingstrata: buildRustingStrataOptionsFromForm(form),
+        basalt: buildBasaltOptionsFromForm(form),
         audiocpp: audiocppOpts,
         extraArgs: form.formExtraArgs,
         ttlSecs:
@@ -722,6 +734,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
       kvCachePreset: m.kvCachePreset,
       mmprojPath: m.mmprojPath,
       rustingstrata: m.rustingstrata ?? null,
+      basalt: m.basalt ?? null,
       audiocpp: m.audiocpp ?? null,
       extraArgs: m.extraArgs,
       ttlSecs: m.ttlSecs,
@@ -1104,6 +1117,7 @@ export const ModelsView: React.FC<ModelsViewProps> = ({
                 {(
                   [
                     { id: "gguf", label: "GGUF" },
+                    { id: "basalt", label: "Basalt" },
                     { id: "audiocpp", label: "audio.cpp" },
                     { id: "whisper", label: "Whisper" },
                     { id: "onnx", label: "ONNX" },
